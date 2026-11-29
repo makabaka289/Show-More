@@ -166,10 +166,13 @@ internal static class DebuffAnalyzer
         Player localPlayer,
         Creature? targetEnemy,
         bool onlyPlayable,
-        out string signature)
+        CardModel? playedCard = null)
     {
         var results = new List<TeammateDebuffSummary>();
-        var sigParts = new List<string>();
+
+        bool isNonEnemyNonAttackCard = playedCard != null
+            && playedCard.Type != CardType.Attack
+            && !TargetsEnemy(playedCard.TargetType);
 
         List<Creature> enemyScope = targetEnemy is { IsEnemy: true, IsAlive: true }
             ? [targetEnemy]
@@ -178,6 +181,11 @@ internal static class DebuffAnalyzer
         foreach (Player teammate in combatState.Players)
         {
             if (teammate == localPlayer || !teammate.Creature.IsAlive)
+            {
+                continue;
+            }
+
+            if (IsPlayerDisconnected(teammate))
             {
                 continue;
             }
@@ -212,6 +220,13 @@ internal static class DebuffAnalyzer
                 bool cardAdded = false;
                 foreach (DebuffInfo debuff in analysis.Debuffs)
                 {
+                    // Playing a non-attack card that does not target any enemy (e.g. Defend / draw)
+                    // does not benefit from waiting for Vulnerable (which only amplifies damage to enemies).
+                    if (isNonEnemyNonAttackCard && debuff.Category == DebuffCategory.Vulnerable)
+                    {
+                        continue;
+                    }
+
                     // For duration debuffs (Vulnerable/Weak), skip only if every enemy in scope already has it.
                     if (ShouldSkipBecauseAlreadyApplied(debuff, enemyScope))
                     {
@@ -243,11 +258,28 @@ internal static class DebuffAnalyzer
 
             string name = GetPlayerDisplayName(teammate);
             results.Add(new TeammateDebuffSummary(teammate, name, ordered, debuffCards));
-            sigParts.Add($"{teammate.NetId}:{string.Join(",", ordered.Select(static d => d.PowerId))}");
         }
 
-        signature = string.Join("|", sigParts);
         return results;
+    }
+
+    public static bool IsPlayerDisconnected(Player player)
+    {
+        try
+        {
+            if (RunManager.Instance is { } runManager
+                && !runManager.IsSingleplayerOrFakeMultiplayer
+                && runManager.RunLobby is { } lobby)
+            {
+                return !lobby.PlayerIds.Contains(player.NetId);
+            }
+        }
+        catch
+        {
+            // Fall back to assuming connected if lobby state is unavailable.
+        }
+
+        return false;
     }
 
     public static string GetPlayerDisplayName(Player player)
@@ -279,12 +311,25 @@ internal static class DebuffAnalyzer
 
     private static bool IsCardLikelyPlayableByTeammate(PlayerCombatState pcs, CardModel card)
     {
-        if (card.Keywords.Contains(CardKeyword.Unplayable))
+        if (card.EnergyCost.CostsX && !card.IsUpgraded && pcs.Energy <= 0)
         {
+            // Unupgraded X-cost debuff cards (e.g. Malaise) apply 0 debuff stacks at 0 energy.
             return false;
         }
 
-        return pcs.HasEnoughResourcesFor(card, out _);
+        try
+        {
+            return card.CanPlay();
+        }
+        catch
+        {
+            if (card.Keywords.Contains(CardKeyword.Unplayable))
+            {
+                return false;
+            }
+
+            return pcs.HasEnoughResourcesFor(card, out _);
+        }
     }
 
     private static bool ShouldSkipBecauseAlreadyApplied(DebuffInfo debuff, List<Creature> enemies)

@@ -1,0 +1,47 @@
+# 复制此文件为 publish.local.ps1 并填写你的本地凭据与平台 ID。
+# 注意：*.local.ps1 已加入 .gitignore，不会被提交到 Git 仓库。
+
+# ==================== Steam 创意工坊 ====================
+# 如已在 build.local.ps1 中配置过 $UploaderExe，这里可留空。
+# if (-not $UploaderExe) {
+#     $UploaderExe = "<ModUploader目录>\ModUploader.exe"
+# }
+
+# ==================== Nexus Mods (N网 v3 API) ====================
+# 1. 个人 API Key：登录 N网 -> 头像 -> Site Preferences -> API Keys -> Personal API Key
+if (-not $NexusApiKey) {
+    $NexusApiKey = ""
+}
+
+# 2. v3 Mod UID：N网 v3 API 使用全局数字 UID（不是 URL 里的短 ID，可通过 v1 API 的 mod.uid 或 v2 GraphQL 的 modUid 查到）
+#    （用于自动同步更新日志 Changelog；不填则只上传文件不写 Changelog）
+if (-not $NexusModId) {
+    $NexusModId = ""
+}
+
+# 3. v3 File ID（文件链 / Group ID，首次发布需先在 N网网页端手动上传第一个版本）
+#    获取方式：Mod 页面 -> Manage Files -> 展开对应文件的 Advanced 区域，或通过 v2 GraphQL 的 groupId 查询
+if (-not $NexusFileId) {
+    $NexusFileId = ""
+}
+
+# 4. 可选显示配置（支持 {version} 占位符；N网 API 要求仅含英文/数字/空格及 _'().-，最长 50 字符）
+if (-not $NexusFileName) {
+    $NexusFileName = "CardReminder"
+}
+
+# 5. 压缩包内部目录结构：
+#    - "Folder"     (推荐，默认)：压缩包内为 CardReminder/CardReminder.dll，适合解压到 Mods/ 或 Vortex 安装
+#    - "ModsFolder"            ：压缩包内为 mods/CardReminder/CardReminder.dll，适合直接解压到游戏根目录
+#    - "Flat"                  ：压缩包内直接平铺 dll/json
+if (-not $NexusZipLayout) {
+    $NexusZipLayout = "Folder"
+}
+
+# 6. 发布新版本时是否自动更新 N网主页版本号 / 自动归档旧版本文件
+if ($null -eq $NexusUpdateModVersion) {
+    $NexusUpdateModVersion = $true
+}
+if ($null -eq $NexusArchiveExisting) {
+    $NexusArchiveExisting = $true
+}

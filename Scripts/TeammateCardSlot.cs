@@ -31,8 +31,16 @@ public sealed partial class TeammateCardSlot : Control
     private float _baseScale = 0.26f;
     private bool _isHovered;
     private bool _isExiting;
+    private bool _isReparenting;
+    private bool _isInteractable = true;
     private bool _isPlayable;
     private bool _vanillaHighlightShown;
+    private bool _hasVisualStateCache;
+    private bool _cachedHasDebuff;
+    private bool _cachedIsPlayable;
+    private Color? _cachedPrimaryColor;
+    private string _cachedDebuffSignature = string.Empty;
+    private int _cachedVanillaGlowState;
     private Tween? _zoomTween;
     private Tween? _pulseTween;
     private Tween? _transitionTween;
@@ -45,7 +53,7 @@ public sealed partial class TeammateCardSlot : Control
 
     public override void _Ready()
     {
-        MouseFilter = MouseFilterEnum.Stop;
+        MouseFilter = _isInteractable ? MouseFilterEnum.Stop : MouseFilterEnum.Ignore;
         MouseDefaultCursorShape = CursorShape.PointingHand;
         ClipContents = false;
 
@@ -90,6 +98,12 @@ public sealed partial class TeammateCardSlot : Control
 
     public override void _ExitTree()
     {
+        if (_isReparenting)
+        {
+            base._ExitTree();
+            return;
+        }
+
         MouseEntered -= OnMouseEntered;
         MouseExited -= OnMouseExited;
         _zoomTween?.Kill();
@@ -102,8 +116,67 @@ public sealed partial class TeammateCardSlot : Control
             _cardNode.QueueFreeSafely();
         }
         _cardNode = null;
+        _hasVisualStateCache = false;
 
         base._ExitTree();
+    }
+
+    public void SetInteractable(bool interactable)
+    {
+        _isInteractable = interactable;
+        if (!_isExiting)
+        {
+            MouseFilter = interactable ? MouseFilterEnum.Stop : MouseFilterEnum.Ignore;
+        }
+
+        if (!interactable)
+        {
+            ForceClearHover();
+        }
+    }
+
+    public void ClearHoverBeforeDetach()
+    {
+        NHoverTipSet.Remove(this);
+        if (_isHovered)
+        {
+            _isHovered = false;
+            HoverStateChanged?.Invoke(false);
+        }
+    }
+
+    public void ForceClearHover()
+    {
+        ClearHoverBeforeDetach();
+
+        if (!IsNodeReady() || _isExiting)
+        {
+            return;
+        }
+
+        _zoomTween?.Kill();
+        _zoomTween = null;
+        _visualRoot.Scale = Vector2.One;
+        _visualRoot.Position = GetRestVisualPosition();
+        ZIndex = 0;
+    }
+
+    public void ReparentPreservingCard(Node newParent)
+    {
+        if (!GodotObject.IsInstanceValid(newParent) || GetParent() == newParent)
+        {
+            return;
+        }
+
+        _isReparenting = true;
+        try
+        {
+            Reparent(newParent, keepGlobalTransform: true);
+        }
+        finally
+        {
+            _isReparenting = false;
+        }
     }
 
     public void SetCard(CardModel card, float baseScale)
@@ -215,7 +288,6 @@ public sealed partial class TeammateCardSlot : Control
         if (_cardNode != null && GodotObject.IsInstanceValid(_cardNode) && _cardNode.IsNodeReady())
         {
             _cardNode.UpdateVisuals(PileType.Hand, CardPreviewMode.Normal);
-            SetMouseIgnoreRecursive(_cardNode);
         }
 
         ApplyCardHighlightAndState(_cardModel);
@@ -258,6 +330,7 @@ public sealed partial class TeammateCardSlot : Control
         if (_cardNode == null || !GodotObject.IsInstanceValid(_cardNode))
         {
             _cardNode = NCard.Create(card, ModelVisibility.Visible);
+            _hasVisualStateCache = false;
             if (_cardNode != null)
             {
                 _cardNode.Visible = true;
@@ -276,10 +349,12 @@ public sealed partial class TeammateCardSlot : Control
         }
         else
         {
+            bool modelChanged = _cardNode.Model != card;
             _cardNode.Visibility = ModelVisibility.Visible;
-            if (_cardNode.Model != card)
+            if (modelChanged)
             {
                 _cardNode.Model = card;
+                _hasVisualStateCache = false;
             }
             _cardNode.Visible = true;
             _cardNode.Rotation = 0f;
@@ -287,7 +362,10 @@ public sealed partial class TeammateCardSlot : Control
             _cardNode.Scale = Vector2.One * _baseScale;
             _cardNode.Position = -_cardNode.Size * 0.5f * _baseScale;
             _cardNode.UpdateVisuals(PileType.Hand, CardPreviewMode.Normal);
-            SetMouseIgnoreRecursive(_cardNode);
+            if (modelChanged)
+            {
+                SetMouseIgnoreRecursive(_cardNode);
+            }
         }
 
         ApplyCardHighlightAndState(card);
@@ -297,9 +375,50 @@ public sealed partial class TeammateCardSlot : Control
     {
         _debuffAnalysis = DebuffAnalyzer.AnalyzeCard(card);
         _isPlayable = EvaluatePlayableByOwner(card);
+
+        bool hasDebuff = _debuffAnalysis.HasEnemyDebuff && _debuffAnalysis.PrimaryHighlightColor.HasValue;
+        Color? primaryColor = hasDebuff ? _debuffAnalysis.PrimaryHighlightColor : null;
+        string debuffSignature = hasDebuff ? BuildDebuffSignature(_debuffAnalysis) : string.Empty;
+
+        int vanillaGlowState = 0;
+        if (!hasDebuff)
+        {
+            bool shouldGlowRed = card.ShouldGlowRed;
+            bool shouldGlowGold = _isPlayable && card.ShouldGlowGold;
+            if (shouldGlowRed)
+            {
+                vanillaGlowState = 3;
+            }
+            else if (shouldGlowGold)
+            {
+                vanillaGlowState = 2;
+            }
+            else if (_isPlayable)
+            {
+                vanillaGlowState = 1;
+            }
+        }
+
+        if (_hasVisualStateCache
+            && _cachedHasDebuff == hasDebuff
+            && _cachedIsPlayable == _isPlayable
+            && Nullable.Equals(_cachedPrimaryColor, primaryColor)
+            && string.Equals(_cachedDebuffSignature, debuffSignature, StringComparison.Ordinal)
+            && _cachedVanillaGlowState == vanillaGlowState)
+        {
+            return;
+        }
+
+        _hasVisualStateCache = true;
+        _cachedHasDebuff = hasDebuff;
+        _cachedIsPlayable = _isPlayable;
+        _cachedPrimaryColor = primaryColor;
+        _cachedDebuffSignature = debuffSignature;
+        _cachedVanillaGlowState = vanillaGlowState;
+
         ClearDebuffBadges();
 
-        if (_debuffAnalysis.HasEnemyDebuff && _debuffAnalysis.PrimaryHighlightColor is Color debuffColor)
+        if (hasDebuff && primaryColor is Color debuffColor)
         {
             // Debuff card: hide vanilla cyan highlight so our debuff color border is unmistakable
             HideVanillaHighlight(instant: true);
@@ -377,19 +496,14 @@ public sealed partial class TeammateCardSlot : Control
         {
             _cardNode.Modulate = Colors.White;
 
-            bool shouldGlowRed = card.ShouldGlowRed;
-            bool shouldGlowGold = _isPlayable && card.ShouldGlowGold;
-            if (_isPlayable || shouldGlowRed || shouldGlowGold)
+            if (vanillaGlowState > 0)
             {
-                Color vanillaColor = NCardHighlight.playableColor;
-                if (shouldGlowRed)
+                Color vanillaColor = vanillaGlowState switch
                 {
-                    vanillaColor = NCardHighlight.red;
-                }
-                else if (shouldGlowGold)
-                {
-                    vanillaColor = NCardHighlight.gold;
-                }
+                    3 => NCardHighlight.red,
+                    2 => NCardHighlight.gold,
+                    _ => NCardHighlight.playableColor
+                };
 
                 if (_cardNode.CardHighlight != null && GodotObject.IsInstanceValid(_cardNode.CardHighlight))
                 {
@@ -406,6 +520,27 @@ public sealed partial class TeammateCardSlot : Control
                 HideVanillaHighlight(instant: false);
             }
         }
+    }
+
+    private static string BuildDebuffSignature(CardDebuffAnalysis analysis)
+    {
+        if (analysis.Debuffs.Count == 0)
+        {
+            return string.Empty;
+        }
+
+        if (analysis.Debuffs.Count == 1)
+        {
+            return analysis.Debuffs[0].PowerId;
+        }
+
+        string[] parts = new string[analysis.Debuffs.Count];
+        for (int i = 0; i < analysis.Debuffs.Count; i++)
+        {
+            parts[i] = analysis.Debuffs[i].PowerId;
+        }
+
+        return string.Join(",", parts);
     }
 
     private void HideVanillaHighlight(bool instant)
@@ -433,6 +568,11 @@ public sealed partial class TeammateCardSlot : Control
         try
         {
             if (card.Owner == null || !CombatManager.Instance.IsInProgress)
+            {
+                return false;
+            }
+
+            if (DebuffAnalyzer.IsPlayerDisconnected(card.Owner))
             {
                 return false;
             }
@@ -521,7 +661,12 @@ public sealed partial class TeammateCardSlot : Control
 
     private void OnMouseEntered()
     {
-        if (_isExiting || NHoverTipSet.shouldBlockHoverTips || NTargetManager.Instance.IsInSelection)
+        if (_isExiting
+            || !_isInteractable
+            || !IsVisibleInTree()
+            || NHoverTipSet.shouldBlockHoverTips
+            || NTargetManager.Instance.IsInSelection
+            || MultiplayerHudGuard.IsHudObscuredOrHidden())
         {
             return;
         }
@@ -547,12 +692,29 @@ public sealed partial class TeammateCardSlot : Control
 
         if (_cardModel != null)
         {
-            NHoverTipSet? tips = NHoverTipSet.CreateAndShow(this, _cardModel.HoverTips, HoverTipAlignment.Right);
+            NHoverTipSet? tips = NHoverTipSet.CreateAndShow(this, _cardModel.HoverTips, HoverTipAlignment.None);
             if (tips != null)
             {
                 Vector2 zoomedHalf = Size * (CardReminderSettings.HoverZoomEnabled ? HoverZoomFactor * 0.5f : 0.5f);
                 Vector2 cardCenterGlobal = GlobalPosition + targetVisualPos;
-                tips.SetGlobalPosition(new Vector2(cardCenterGlobal.X + zoomedHalf.X + 16f, Math.Max(78f, cardCenterGlobal.Y - zoomedHalf.Y)));
+                const float tipGap = 12f;
+                Rect2 zoomedRect = new(
+                    new Vector2(cardCenterGlobal.X - zoomedHalf.X - tipGap, cardCenterGlobal.Y - zoomedHalf.Y),
+                    new Vector2(zoomedHalf.X * 2f + tipGap * 2f, zoomedHalf.Y * 2f));
+
+                HoverTipAlignment alignment = HoverTipAlignment.Right;
+                if (IsInsideTree())
+                {
+                    Rect2 visibleRect = GetCanvasTransform().AffineInverse() * GetViewportRect();
+                    float rightSpace = visibleRect.End.X - zoomedRect.End.X;
+                    float leftSpace = zoomedRect.Position.X - visibleRect.Position.X;
+                    if (rightSpace < NHoverTipSet.hoverTipWidth + 16f && leftSpace > rightSpace)
+                    {
+                        alignment = HoverTipAlignment.Left;
+                    }
+                }
+
+                tips.SetAlignment(zoomedRect, alignment);
             }
         }
     }
@@ -564,8 +726,11 @@ public sealed partial class TeammateCardSlot : Control
             return;
         }
 
-        _isHovered = false;
-        HoverStateChanged?.Invoke(false);
+        if (_isHovered)
+        {
+            _isHovered = false;
+            HoverStateChanged?.Invoke(false);
+        }
         NHoverTipSet.Remove(this);
 
         _zoomTween?.Kill();

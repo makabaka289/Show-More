@@ -3,12 +3,20 @@ using System.Linq;
 using Godot;
 using MegaCrit.Sts2.Core.Combat;
 using MegaCrit.Sts2.Core.Context;
+using MegaCrit.Sts2.Core.Entities.Multiplayer;
 using MegaCrit.Sts2.Core.Entities.Players;
 using MegaCrit.Sts2.Core.Models;
+using MegaCrit.Sts2.Core.Multiplayer.Game.Lobby;
+using MegaCrit.Sts2.Core.Nodes;
 using MegaCrit.Sts2.Core.Nodes.Cards;
 using MegaCrit.Sts2.Core.Nodes.Combat;
 using MegaCrit.Sts2.Core.Nodes.Multiplayer;
+using MegaCrit.Sts2.Core.Nodes.Screens.Capstones;
+using MegaCrit.Sts2.Core.Nodes.Screens.Map;
+using MegaCrit.Sts2.Core.Nodes.Screens.Overlays;
+using MegaCrit.Sts2.Core.Nodes.Screens.ScreenContext;
 using MegaCrit.Sts2.Core.Rooms;
+using MegaCrit.Sts2.Core.Runs;
 
 namespace CardReminder.Scripts;
 
@@ -22,17 +30,25 @@ public sealed partial class TeammatePlayerStateAttachment : Node
     public const string AttachmentId = "teammate_player_state_ui";
     public const string AttachmentNodeName = "CardReminderPlayerStateAttachment";
 
+    private const float ResourceBarGapRight = 8f;
     private const float CardTrayGapRight = 14f;
+    private const float MinCardScale = 0.18f;
 
     private NMultiplayerPlayerState? _playerState;
     private Player? _player;
     private NHealthBar? _healthBar;
     private HBoxContainer? _topContainer;
+    private Control? _selectionReticle;
 
     private TeammateResourceBar? _resourceBar;
     private TeammateCardTray? _cardTray;
 
     private PlayerCombatState? _subscribedCombatState;
+    private RunLobby? _subscribedLobby;
+    private NMapScreen? _subscribedMapScreen;
+    private NCapstoneContainer? _subscribedCapstone;
+    private NOverlayStack? _subscribedOverlayStack;
+
     private Vector2 _baseMinSize;
     private float _headerHeight;
     private bool _refreshQueued;
@@ -54,9 +70,17 @@ public sealed partial class TeammatePlayerStateAttachment : Node
         _playerState = playerState;
         _player = playerState.Player;
         _topContainer = playerState.GetNodeOrNull<HBoxContainer>("TopInfoContainer");
-        _healthBar = playerState.GetNodeOrNull<NHealthBar>("%HealthBar");
+        _healthBar = playerState.GetNodeOrNull<NHealthBar>("%HealthBar")
+            ?? playerState.GetNodeOrNull<NHealthBar>("HealthBar");
+        _selectionReticle = playerState.GetNodeOrNull<Control>("SelectionReticle")
+            ?? playerState.GetNodeOrNull<Control>("%SelectionReticle");
 
         _baseMinSize = playerState.CustomMinimumSize;
+        if (_baseMinSize.Y < 24f)
+        {
+            _baseMinSize = new Vector2(_baseMinSize.X, 64f);
+        }
+
         _headerHeight = ResolveHeaderHeight(playerState);
 
         SetupResourceBar();
@@ -68,6 +92,7 @@ public sealed partial class TeammatePlayerStateAttachment : Node
             BindCombatState();
         }
 
+        SyncHudOcclusionState();
         QueueRefresh();
     }
 
@@ -121,18 +146,18 @@ public sealed partial class TeammatePlayerStateAttachment : Node
         _resourceBar.LayoutWidthChanged += OnResourceBarWidthChanged;
         _resourceBar.Resized += OnResourceBarWidthChanged;
 
+        // Place _resourceBar as a direct child of _playerState AFTER Hitbox and SelectionReticle
+        // so vanilla UpdateSelectionReticleWidth() never stretches Hitbox over potions,
+        // and potion icons always sit above Hitbox for mouse hover even when HealthBar is wider than PlayerName.
+        _playerState.AddChild(_resourceBar);
+
         if (_topContainer != null && GodotObject.IsInstanceValid(_topContainer))
         {
-            _topContainer.AddChild(_resourceBar);
             _topContainer.Resized += OnTopContainerResized;
-        }
-        else
-        {
-            _playerState.AddChild(_resourceBar);
-            _resourceBar.Position = new Vector2(180f, 4f);
         }
 
         _resourceBar.Bind(_player);
+        PositionResourceBar();
     }
 
     private void SetupCardTray()
@@ -165,6 +190,38 @@ public sealed partial class TeammatePlayerStateAttachment : Node
         CombatManager.Instance.PlayerUnendedTurn += OnPlayerTurnReadyChanged;
         CombatManager.Instance.StateTracker.CombatStateChanged += OnCombatStateChanged;
         CardReminderSettings.SettingsChanged += OnSettingsChanged;
+        PlayCardDebuffReminder.OverlayVisibilityChanged += OnScreenOcclusionChanged;
+
+        if (ActiveScreenContext.Instance != null)
+        {
+            ActiveScreenContext.Instance.Updated += OnScreenOcclusionChanged;
+        }
+
+        if (NMapScreen.Instance is { } mapScreen && GodotObject.IsInstanceValid(mapScreen))
+        {
+            _subscribedMapScreen = mapScreen;
+            _subscribedMapScreen.Opened += OnScreenOcclusionChanged;
+            _subscribedMapScreen.Closed += OnScreenOcclusionChanged;
+        }
+
+        if (NCapstoneContainer.Instance is { } capstone && GodotObject.IsInstanceValid(capstone))
+        {
+            _subscribedCapstone = capstone;
+            _subscribedCapstone.Changed += OnScreenOcclusionChanged;
+        }
+
+        if (NOverlayStack.Instance is { } overlays && GodotObject.IsInstanceValid(overlays))
+        {
+            _subscribedOverlayStack = overlays;
+            _subscribedOverlayStack.Changed += OnScreenOcclusionChanged;
+        }
+
+        if (RunManager.Instance?.RunLobby is { } lobby)
+        {
+            _subscribedLobby = lobby;
+            _subscribedLobby.RemotePlayerDisconnected += OnRemotePlayerDisconnected;
+            _subscribedLobby.PlayerRejoined += OnPlayerRejoined;
+        }
     }
 
     private void CleanupSubscriptions()
@@ -176,6 +233,47 @@ public sealed partial class TeammatePlayerStateAttachment : Node
         CombatManager.Instance.PlayerUnendedTurn -= OnPlayerTurnReadyChanged;
         CombatManager.Instance.StateTracker.CombatStateChanged -= OnCombatStateChanged;
         CardReminderSettings.SettingsChanged -= OnSettingsChanged;
+        PlayCardDebuffReminder.OverlayVisibilityChanged -= OnScreenOcclusionChanged;
+
+        if (ActiveScreenContext.Instance != null)
+        {
+            ActiveScreenContext.Instance.Updated -= OnScreenOcclusionChanged;
+        }
+
+        if (_subscribedMapScreen != null)
+        {
+            if (GodotObject.IsInstanceValid(_subscribedMapScreen))
+            {
+                _subscribedMapScreen.Opened -= OnScreenOcclusionChanged;
+                _subscribedMapScreen.Closed -= OnScreenOcclusionChanged;
+            }
+            _subscribedMapScreen = null;
+        }
+
+        if (_subscribedCapstone != null)
+        {
+            if (GodotObject.IsInstanceValid(_subscribedCapstone))
+            {
+                _subscribedCapstone.Changed -= OnScreenOcclusionChanged;
+            }
+            _subscribedCapstone = null;
+        }
+
+        if (_subscribedOverlayStack != null)
+        {
+            if (GodotObject.IsInstanceValid(_subscribedOverlayStack))
+            {
+                _subscribedOverlayStack.Changed -= OnScreenOcclusionChanged;
+            }
+            _subscribedOverlayStack = null;
+        }
+
+        if (_subscribedLobby != null)
+        {
+            _subscribedLobby.RemotePlayerDisconnected -= OnRemotePlayerDisconnected;
+            _subscribedLobby.PlayerRejoined -= OnPlayerRejoined;
+            _subscribedLobby = null;
+        }
 
         if (_topContainer != null && GodotObject.IsInstanceValid(_topContainer))
         {
@@ -224,11 +322,34 @@ public sealed partial class TeammatePlayerStateAttachment : Node
         _subscribedCombatState = null;
     }
 
+    private void OnScreenOcclusionChanged()
+    {
+        if (!GodotObject.IsInstanceValid(this) || !IsInsideTree())
+        {
+            return;
+        }
+
+        SyncHudOcclusionState();
+        CallDeferred(nameof(SyncHudOcclusionState));
+    }
+
+    private void SyncHudOcclusionState()
+    {
+        if (!GodotObject.IsInstanceValid(this) || !IsInsideTree())
+        {
+            return;
+        }
+
+        bool obscured = MultiplayerHudGuard.IsScreenObscuringHud();
+        _cardTray?.SetObscured(obscured);
+        _resourceBar?.SetInteractable(!obscured);
+    }
+
     private void OnTopContainerResized()
     {
         if (GodotObject.IsInstanceValid(this) && IsInsideTree())
         {
-            CallDeferred(nameof(PositionCardTray));
+            CallDeferred(nameof(RepositionHeaderAndTray));
         }
     }
 
@@ -236,8 +357,39 @@ public sealed partial class TeammatePlayerStateAttachment : Node
     {
         if (GodotObject.IsInstanceValid(this) && IsInsideTree())
         {
-            PositionCardTray();
-            CallDeferred(nameof(PositionCardTray));
+            RepositionHeaderAndTray();
+            CallDeferred(nameof(RepositionHeaderAndTray));
+        }
+    }
+
+    private void RepositionHeaderAndTray()
+    {
+        if (!GodotObject.IsInstanceValid(this) || !IsInsideTree())
+        {
+            return;
+        }
+
+        PositionResourceBar();
+        float? targetGlobalX = PositionCardTray();
+        if (targetGlobalX.HasValue)
+        {
+            _cardTray?.UpdateAvailableWidth(targetGlobalX.Value);
+        }
+    }
+
+    private void OnRemotePlayerDisconnected(ulong playerId)
+    {
+        if (_player != null && _player.NetId == playerId)
+        {
+            QueueRefresh();
+        }
+    }
+
+    private void OnPlayerRejoined(RunLobbyPlayer rejoined)
+    {
+        if (_player != null && _player.NetId == rejoined.id)
+        {
+            QueueRefresh();
         }
     }
 
@@ -303,7 +455,7 @@ public sealed partial class TeammatePlayerStateAttachment : Node
             return;
         }
 
-        _resourceBar?.RefreshAll();
+        _resourceBar?.RefreshAll(animate: false);
         QueueRefresh();
     }
 
@@ -327,35 +479,79 @@ public sealed partial class TeammatePlayerStateAttachment : Node
             return;
         }
 
-        _resourceBar?.RefreshAll();
+        SyncHudOcclusionState();
 
-        bool isLocalPlayer = LocalContext.IsMe(_player);
-        bool shouldShowCards = CombatManager.Instance.IsInProgress
-            && CardReminderSettings.ShowTeammateHandCards
-            && (!isLocalPlayer || CardReminderSettings.ShowOwnHandCards);
-
+        bool shouldShowCards = ShouldShowCardsForPlayer(_player);
         if (shouldShowCards && _subscribedCombatState == null)
         {
             BindCombatState();
         }
 
         float measuredHeader = ResolveHeaderHeight(_playerState);
-        if (measuredHeader > 30f && (_cardTray == null || !_cardTray.Visible))
+        if (measuredHeader > 30f)
         {
             _headerHeight = measuredHeader;
         }
 
-        PositionCardTray();
-        _cardTray?.UpdateCards(_player, shouldShowCards);
-        _cardTray?.RefreshCardVisuals();
-        ApplyPlayerStateHeight(shouldShowCards);
+        PositionResourceBar();
+        float? targetTrayGlobalX = PositionCardTray();
+        float effectiveScale = ComputeEffectiveCardScale();
+
+        _cardTray?.UpdateCards(_player, shouldShowCards, effectiveScale, targetTrayGlobalX);
+        ApplyPlayerStateHeight(shouldShowCards, effectiveScale);
     }
 
-    private void PositionCardTray()
+    private static bool ShouldShowCardsForPlayer(Player player)
     {
-        if (_cardTray == null || !GodotObject.IsInstanceValid(_cardTray) || _playerState == null || !GodotObject.IsInstanceValid(_playerState))
+        if (!CombatManager.Instance.IsInProgress || !CardReminderSettings.ShowTeammateHandCards)
+        {
+            return false;
+        }
+
+        if (player.Creature != null && !player.Creature.IsAlive)
+        {
+            return false;
+        }
+
+        bool isLocalPlayer = LocalContext.IsMe(player);
+        return !isLocalPlayer || CardReminderSettings.ShowOwnHandCards;
+    }
+
+    private void PositionResourceBar()
+    {
+        if (_resourceBar == null
+            || !GodotObject.IsInstanceValid(_resourceBar)
+            || _playerState == null
+            || !GodotObject.IsInstanceValid(_playerState))
         {
             return;
+        }
+
+        float nativeTopRight = ResolveNativeTopRightEdge(_playerState);
+        float barHeight = Math.Max(_resourceBar.Size.Y, _resourceBar.GetCombinedMinimumSize().Y);
+        if (barHeight <= 0f)
+        {
+            barHeight = 26f;
+        }
+
+        float barY = 6f;
+        if (_topContainer != null && GodotObject.IsInstanceValid(_topContainer))
+        {
+            float topHeight = Math.Max(_topContainer.Size.Y, _topContainer.GetCombinedMinimumSize().Y);
+            barY = _topContainer.Position.Y + Math.Max(0f, (topHeight - barHeight) * 0.5f);
+        }
+
+        _resourceBar.Position = new Vector2(nativeTopRight + ResourceBarGapRight, barY);
+    }
+
+    private float? PositionCardTray()
+    {
+        if (_cardTray == null
+            || !GodotObject.IsInstanceValid(_cardTray)
+            || _playerState == null
+            || !GodotObject.IsInstanceValid(_playerState))
+        {
+            return null;
         }
 
         float rightEdge = ResolvePlayerInfoRightEdge(_playerState);
@@ -373,6 +569,74 @@ public sealed partial class TeammatePlayerStateAttachment : Node
             _trayPosTween?.Kill();
             _cardTray.Position = new Vector2(targetX, 0f);
         }
+
+        return _playerState.GlobalPosition.X + targetX;
+    }
+
+    private float ComputeEffectiveCardScale()
+    {
+        float userScale = CardReminderSettings.CardScale;
+        if (_playerState == null || !GodotObject.IsInstanceValid(_playerState) || !CombatManager.Instance.IsInProgress)
+        {
+            return userScale;
+        }
+
+        ICombatState? combatState = _player?.Creature?.CombatState;
+        if (combatState == null || combatState.Players.Count <= 2)
+        {
+            return userScale;
+        }
+
+        int cardRows = 0;
+        int compactRows = 0;
+        foreach (Player p in combatState.Players)
+        {
+            if (ShouldShowCardsForPlayer(p))
+            {
+                cardRows++;
+            }
+            else
+            {
+                compactRows++;
+            }
+        }
+
+        if (cardRows < 3)
+        {
+            return userScale;
+        }
+
+        NMultiplayerPlayerStateContainer? container = NRun.Instance?.GlobalUi?.MultiplayerPlayerContainer;
+        if (container == null || !GodotObject.IsInstanceValid(container) || !container.IsInsideTree())
+        {
+            return userScale;
+        }
+
+        Rect2 visibleRect = container.GetCanvasTransform().AffineInverse() * container.GetViewportRect();
+        float bottomSafeArea = Math.Max(230f, visibleRect.Size.Y * 0.235f);
+        float containerTopY = Math.Max(visibleRect.Position.Y + 80f, container.GlobalPosition.Y);
+        float availableHeight = visibleRect.End.Y - bottomSafeArea - containerTopY;
+
+        int totalRows = cardRows + compactRows;
+        float rowSeparation = _playerState.GetParent() is BoxContainer box
+            ? box.GetThemeConstant("separation")
+            : container.GetThemeConstant("separation");
+        if (rowSeparation <= 0f)
+        {
+            rowSeparation = 8f;
+        }
+
+        float compactHeight = compactRows * Math.Max(64f, _baseMinSize.Y);
+        float totalSeparations = Math.Max(0, totalRows - 1) * rowSeparation;
+        float heightForCardRows = availableHeight - compactHeight - totalSeparations;
+        if (heightForCardRows <= 0f)
+        {
+            return Math.Min(userScale, MinCardScale);
+        }
+
+        float maxRowHeight = heightForCardRows / cardRows;
+        float maxScale = (maxRowHeight - 8f) / NCard.defaultSize.Y;
+        return Math.Clamp(Math.Min(userScale, maxScale), MinCardScale, userScale);
     }
 
     private void OnTrayHeightChanged(float _)
@@ -382,15 +646,11 @@ public sealed partial class TeammatePlayerStateAttachment : Node
             return;
         }
 
-        bool isLocalPlayer = LocalContext.IsMe(_player);
-        bool shouldShowCards = CombatManager.Instance.IsInProgress
-            && CardReminderSettings.ShowTeammateHandCards
-            && (!isLocalPlayer || CardReminderSettings.ShowOwnHandCards);
-
-        ApplyPlayerStateHeight(shouldShowCards);
+        bool shouldShowCards = ShouldShowCardsForPlayer(_player);
+        ApplyPlayerStateHeight(shouldShowCards, ComputeEffectiveCardScale());
     }
 
-    private void ApplyPlayerStateHeight(bool inCombatWithCardsEnabled)
+    private void ApplyPlayerStateHeight(bool inCombatWithCardsEnabled, float effectiveScale)
     {
         if (_playerState == null || !GodotObject.IsInstanceValid(_playerState))
         {
@@ -398,11 +658,11 @@ public sealed partial class TeammatePlayerStateAttachment : Node
         }
 
         float trayHeight = _cardTray?.CurrentTrayHeight ?? 0f;
-        float singleRowHeight = NCard.defaultSize.Y * CardReminderSettings.CardScale + 6f;
+        float singleRowHeight = NCard.defaultSize.Y * effectiveScale + 4f;
 
         // Keep at least single-row height stable throughout combat so rows never jump when hand empties at turn end
         float desiredHeight = inCombatWithCardsEnabled
-            ? Math.Max(_baseMinSize.Y, Math.Max(HeaderHeight, Math.Max(singleRowHeight, trayHeight) + 6f))
+            ? Math.Max(_baseMinSize.Y, Math.Max(HeaderHeight, Math.Max(singleRowHeight, trayHeight) + 2f))
             : _baseMinSize.Y;
 
         Vector2 newMin = new(_baseMinSize.X, desiredHeight);
@@ -416,21 +676,48 @@ public sealed partial class TeammatePlayerStateAttachment : Node
 
     public void ClampHitboxToHeader(NMultiplayerPlayerState playerState)
     {
-        if (!GodotObject.IsInstanceValid(playerState))
+        if (!GodotObject.IsInstanceValid(playerState) || !IsInsideTree())
         {
             return;
         }
 
-        if (playerState.Hitbox != null && GodotObject.IsInstanceValid(playerState.Hitbox))
+        // Always enqueue unconditionally so this runs AFTER vanilla UpdateSelectionReticleWidth()'s queued SetDeferred calls.
+        CallDeferred(nameof(ApplyClampedHitboxAndReticleDeferred));
+    }
+
+    private void ApplyClampedHitboxAndReticleDeferred()
+    {
+        if (_playerState == null || !GodotObject.IsInstanceValid(_playerState) || !_playerState.IsInsideTree())
         {
-            Vector2 hitboxSize = playerState.Hitbox.Size;
-            float maxHitboxWidth = ResolvePlayerInfoRightEdge(playerState) + 6f;
-            float clampedWidth = hitboxSize.X > maxHitboxWidth ? maxHitboxWidth : hitboxSize.X;
-            float clampedHeight = hitboxSize.Y > HeaderHeight + 2f ? HeaderHeight : hitboxSize.Y;
-            if (!Mathf.IsEqualApprox(clampedWidth, hitboxSize.X) || !Mathf.IsEqualApprox(clampedHeight, hitboxSize.Y))
+            return;
+        }
+
+        float headerHeight = HeaderHeight;
+        float maxNativeWidth = ResolveNativeHeaderRightEdge(_playerState) + 6f;
+
+        if (_playerState.Hitbox != null && GodotObject.IsInstanceValid(_playerState.Hitbox))
+        {
+            Vector2 hitboxSize = _playerState.Hitbox.Size;
+            float targetWidth = hitboxSize.X > 1f
+                ? Math.Min(hitboxSize.X, maxNativeWidth)
+                : maxNativeWidth;
+            _playerState.Hitbox.Size = new Vector2(targetWidth, headerHeight);
+        }
+
+        if (_selectionReticle != null && GodotObject.IsInstanceValid(_selectionReticle))
+        {
+            // Prevent anchor_bottom = 1.0 from stretching the reticle vertically across the card tray
+            if (!Mathf.IsZeroApprox(_selectionReticle.AnchorBottom))
             {
-                playerState.Hitbox.SetDeferred(Control.PropertyName.Size, new Vector2(clampedWidth, clampedHeight));
+                _selectionReticle.AnchorBottom = 0f;
             }
+            _selectionReticle.OffsetTop = 0f;
+            _selectionReticle.OffsetBottom = headerHeight;
+            Vector2 reticleSize = _selectionReticle.Size;
+            float targetReticleWidth = reticleSize.X > 1f
+                ? Math.Min(reticleSize.X, maxNativeWidth + 6f)
+                : maxNativeWidth;
+            _selectionReticle.Size = new Vector2(targetReticleWidth, headerHeight);
         }
     }
 
@@ -443,51 +730,89 @@ public sealed partial class TeammatePlayerStateAttachment : Node
         }
     }
 
-    private float ResolvePlayerInfoRightEdge(NMultiplayerPlayerState playerState)
+    private float GetMaxAllowedRightEdge(NMultiplayerPlayerState playerState)
     {
-        float maxRight = 190f;
+        if (playerState.IsInsideTree())
+        {
+            Rect2 visibleRect = playerState.GetCanvasTransform().AffineInverse() * playerState.GetViewportRect();
+            if (visibleRect.Size.X > 100f)
+            {
+                return Math.Max(640f, visibleRect.Size.X * 0.50f);
+            }
+        }
+
+        return 840f;
+    }
+
+    private float ResolveNativeTopRightEdge(NMultiplayerPlayerState playerState)
+    {
+        float maxAllowedRight = GetMaxAllowedRightEdge(playerState);
+        float maxRight = 150f;
 
         if (_topContainer != null && GodotObject.IsInstanceValid(_topContainer) && _topContainer.IsInsideTree())
         {
+            float containerLocalX = _topContainer.Position.X;
             foreach (Control child in _topContainer.GetChildren().OfType<Control>())
             {
-                if (!child.Visible)
+                if (!child.Visible || ReferenceEquals(child, _resourceBar))
                 {
                     continue;
                 }
 
-                float width = ReferenceEquals(child, _resourceBar)
-                    ? _resourceBar.EstimateRequiredWidth()
-                    : Math.Max(child.Size.X, child.GetCombinedMinimumSize().X);
-                if (width <= 0f)
+                float width = Math.Max(child.Size.X, child.GetCombinedMinimumSize().X);
+                if (!float.IsFinite(width) || width <= 0f)
                 {
                     continue;
                 }
 
-                float right = child.GlobalPosition.X - playerState.GlobalPosition.X + width;
-                if (right > maxRight && right < 640f)
+                float right = containerLocalX + child.Position.X + width;
+                if (float.IsFinite(right) && right > maxRight)
                 {
-                    maxRight = right;
+                    maxRight = Math.Min(right, maxAllowedRight);
                 }
             }
         }
 
-        if (_resourceBar != null && GodotObject.IsInstanceValid(_resourceBar) && _resourceBar.Visible && _resourceBar.IsInsideTree())
-        {
-            float barRight = _resourceBar.GlobalPosition.X - playerState.GlobalPosition.X + _resourceBar.EstimateRequiredWidth();
-            if (barRight > maxRight && barRight < 640f)
-            {
-                maxRight = barRight;
-            }
-        }
+        return maxRight;
+    }
+
+    private float ResolveNativeHeaderRightEdge(NMultiplayerPlayerState playerState)
+    {
+        float maxAllowedRight = GetMaxAllowedRightEdge(playerState);
+        float maxRight = Math.Max(190f, ResolveNativeTopRightEdge(playerState));
 
         Control? hpBarBox = _healthBar?.HpBarContainer ?? _healthBar;
         if (hpBarBox != null && GodotObject.IsInstanceValid(hpBarBox) && hpBarBox.IsInsideTree())
         {
-            float hpRight = hpBarBox.GlobalPosition.X - playerState.GlobalPosition.X + hpBarBox.Size.X;
-            if (hpRight > maxRight && hpRight < 640f)
+            float hpWidth = hpBarBox.Size.X;
+            if (float.IsFinite(hpWidth) && hpWidth > 0f)
             {
-                maxRight = hpRight;
+                float hpRight = hpBarBox.GlobalPosition.X - playerState.GlobalPosition.X + hpWidth;
+                if (float.IsFinite(hpRight) && hpRight > maxRight)
+                {
+                    maxRight = Math.Min(hpRight, maxAllowedRight);
+                }
+            }
+        }
+
+        return maxRight;
+    }
+
+    private float ResolvePlayerInfoRightEdge(NMultiplayerPlayerState playerState)
+    {
+        float maxAllowedRight = GetMaxAllowedRightEdge(playerState);
+        float maxRight = ResolveNativeHeaderRightEdge(playerState);
+
+        if (_resourceBar != null && GodotObject.IsInstanceValid(_resourceBar) && _resourceBar.Visible)
+        {
+            float barRequiredWidth = _resourceBar.EstimateRequiredWidth();
+            if (float.IsFinite(barRequiredWidth) && barRequiredWidth > 0f)
+            {
+                float barRight = _resourceBar.Position.X + barRequiredWidth;
+                if (float.IsFinite(barRight) && barRight > maxRight)
+                {
+                    maxRight = Math.Min(barRight, maxAllowedRight);
+                }
             }
         }
 
@@ -496,36 +821,37 @@ public sealed partial class TeammatePlayerStateAttachment : Node
 
     private float ResolveHeaderHeight(NMultiplayerPlayerState playerState)
     {
-        float maxBottom = 0f;
+        float baseHeight = _baseMinSize.Y is > 24f and < 100f ? _baseMinSize.Y : 64f;
+        float maxBottom = baseHeight;
 
-        if (_healthBar != null && GodotObject.IsInstanceValid(_healthBar) && _healthBar.IsInsideTree())
+        // Measure only HpBarContainer (fixed height ~15-16px), NEVER _healthBar.Size.Y which stretches with anchor_bottom=1.0
+        Control? hpBarContainer = _healthBar?.HpBarContainer;
+        if (hpBarContainer != null && GodotObject.IsInstanceValid(hpBarContainer) && hpBarContainer.IsInsideTree())
         {
-            float hbBottom = _healthBar.GlobalPosition.Y - playerState.GlobalPosition.Y + _healthBar.Size.Y;
-            if (hbBottom > 24f && hbBottom < 140f)
+            float hpHeight = hpBarContainer.Size.Y;
+            if (hpHeight is > 4f and < 48f)
             {
-                maxBottom = Math.Max(maxBottom, hbBottom);
+                float hbBottom = hpBarContainer.GlobalPosition.Y - playerState.GlobalPosition.Y + hpHeight + 6f;
+                if (hbBottom is > 24f and < 96f)
+                {
+                    maxBottom = Math.Max(maxBottom, hbBottom);
+                }
             }
         }
 
         if (_topContainer != null && GodotObject.IsInstanceValid(_topContainer) && _topContainer.IsInsideTree())
         {
-            float topBottom = _topContainer.GlobalPosition.Y - playerState.GlobalPosition.Y + _topContainer.Size.Y;
-            if (topBottom > 24f && topBottom < 140f)
+            float topHeight = Math.Max(_topContainer.Size.Y, _topContainer.GetCombinedMinimumSize().Y);
+            if (topHeight is > 8f and < 64f)
             {
-                maxBottom = Math.Max(maxBottom, topBottom);
+                float topBottom = _topContainer.Position.Y + topHeight + 4f;
+                if (topBottom is > 24f and < 96f)
+                {
+                    maxBottom = Math.Max(maxBottom, topBottom);
+                }
             }
         }
 
-        if (maxBottom > 24f)
-        {
-            return maxBottom + 4f;
-        }
-
-        if (_baseMinSize.Y > 24f && _baseMinSize.Y < 140f)
-        {
-            return _baseMinSize.Y;
-        }
-
-        return 64f;
+        return Math.Clamp(maxBottom, 64f, 84f);
     }
 }

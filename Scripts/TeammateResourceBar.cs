@@ -2,11 +2,14 @@ using System;
 using System.Collections.Generic;
 using Godot;
 using MegaCrit.Sts2.Core.Context;
+using MegaCrit.Sts2.Core.Entities.Multiplayer;
 using MegaCrit.Sts2.Core.Entities.Players;
 using MegaCrit.Sts2.Core.Helpers;
 using MegaCrit.Sts2.Core.HoverTips;
 using MegaCrit.Sts2.Core.Models;
+using MegaCrit.Sts2.Core.Multiplayer.Game.Lobby;
 using MegaCrit.Sts2.Core.Nodes.HoverTips;
+using MegaCrit.Sts2.Core.Runs;
 
 namespace CardReminder.Scripts;
 
@@ -20,21 +23,26 @@ public sealed partial class TeammateResourceBar : HBoxContainer
     private const string NativeGoldIconPath = "res://images/atlases/ui_atlas.sprites/top_bar/top_bar_gold.tres";
     private const double PotionDropDurationSeconds = 1.0;
     private const float PotionDropStartOffsetY = -36f;
-    private const float PotionIconSize = 22f;
-    private const int PotionSpacing = 4;
-    private const float GoldAreaFixedWidth = 68f;
+    private const float PotionIconSize = 26f;
+    private const int PotionSpacing = 5;
+    private const float GoldAreaFixedWidth = 80f;
 
     private static Texture2D? _cachedGoldTexture;
 
     private Player? _player;
+    private RunLobby? _subscribedLobby;
+    private bool _subscribedRoomEntered;
     private Control _goldContainer = null!;
     private Label _goldLabel = null!;
     private Control _potionZone = null!;
     private HBoxContainer _potionContainer = null!;
 
     private readonly List<Control> _potionNodes = [];
-    private readonly List<PotionModel> _previousPotionSnapshot = [];
+    private readonly Dictionary<PotionModel, Control> _potionNodesByModel = new(ReferenceEqualityComparer.Instance);
     private bool _hasInitializedPotions;
+    private bool _isInteractable = true;
+    private float _lastNotifiedWidth = -1f;
+    private bool _goldResizeQueued;
 
     private int _displayedGold;
     private bool _hasInitializedGold;
@@ -113,6 +121,7 @@ public sealed partial class TeammateResourceBar : HBoxContainer
         _goldLabel.AddThemeColorOverride("font_outline_color", new Color(0.08f, 0.06f, 0.05f, 0.95f));
         _goldLabel.AddThemeConstantOverride("outline_size", 4);
         _goldLabel.AddThemeFontSizeOverride("font_size", 16);
+        _goldLabel.Resized += OnGoldLabelResized;
         goldBox.AddChild(_goldLabel);
 
         AddChild(goldBox);
@@ -158,7 +167,7 @@ public sealed partial class TeammateResourceBar : HBoxContainer
         _player = player;
         _hasInitializedGold = false;
         _hasInitializedPotions = false;
-        _previousPotionSnapshot.Clear();
+        ClearPotionNodes();
 
         // Only subscribe and display for teammates (never for the local player)
         if (!LocalContext.IsMe(player))
@@ -169,16 +178,41 @@ public sealed partial class TeammateResourceBar : HBoxContainer
         RefreshAll();
     }
 
+    public void SetInteractable(bool interactable)
+    {
+        if (_isInteractable == interactable)
+        {
+            return;
+        }
+
+        _isInteractable = interactable;
+        foreach (Control node in _potionNodes)
+        {
+            if (GodotObject.IsInstanceValid(node))
+            {
+                node.MouseFilter = interactable ? MouseFilterEnum.Stop : MouseFilterEnum.Ignore;
+                if (!interactable)
+                {
+                    NHoverTipSet.Remove(node);
+                }
+            }
+        }
+    }
+
     public override void _ExitTree()
     {
         Unsubscribe();
+        if (GodotObject.IsInstanceValid(_goldLabel))
+        {
+            _goldLabel.Resized -= OnGoldLabelResized;
+        }
         _goldValueTween?.Kill();
         _goldScaleTween?.Kill();
         ClearPotionNodes();
         base._ExitTree();
     }
 
-    public void RefreshAll()
+    public void RefreshAll(bool animate = true)
     {
         if (!IsNodeReady())
         {
@@ -186,16 +220,21 @@ public sealed partial class TeammateResourceBar : HBoxContainer
         }
 
         bool isTeammate = _player != null && !LocalContext.IsMe(_player);
-        Visible = CardReminderSettings.ShowGoldAndPotions && isTeammate;
+        bool nextVisible = CardReminderSettings.ShowGoldAndPotions && isTeammate;
+        bool visibilityChanged = Visible != nextVisible;
+        Visible = nextVisible;
         if (!Visible || _player == null)
         {
-            LayoutWidthChanged?.Invoke();
+            if (visibilityChanged)
+            {
+                NotifyLayoutWidthChanged(force: true);
+            }
             return;
         }
 
-        RefreshGold(animate: _hasInitializedGold);
-        RefreshPotions(animateNewPotions: _hasInitializedPotions);
-        LayoutWidthChanged?.Invoke();
+        RefreshGold(animate: animate && _hasInitializedGold);
+        bool potionsLayoutChanged = RefreshPotions(animateNewPotions: animate && _hasInitializedPotions);
+        NotifyLayoutWidthChanged(force: visibilityChanged || potionsLayoutChanged);
     }
 
     /// <summary>
@@ -210,10 +249,43 @@ public sealed partial class TeammateResourceBar : HBoxContainer
         }
 
         float measured = Math.Max(Size.X, GetCombinedMinimumSize().X);
+        float goldWidth = GodotObject.IsInstanceValid(_goldContainer)
+            ? Math.Max(GoldAreaFixedWidth, _goldContainer.GetCombinedMinimumSize().X)
+            : GoldAreaFixedWidth;
         int reservedSlots = Math.Max(_player.MaxPotionCount, _potionNodes.Count);
         float potionZoneWidth = ComputeReservedPotionZoneWidth(reservedSlots);
-        float estimated = 1f + 6f + GoldAreaFixedWidth + 6f + potionZoneWidth;
+        float estimated = 1f + 6f + goldWidth + 6f + potionZoneWidth;
         return Math.Max(measured, estimated);
+    }
+
+    private void NotifyLayoutWidthChanged(bool force = false)
+    {
+        float width = EstimateRequiredWidth();
+        if (force || !Mathf.IsEqualApprox(width, _lastNotifiedWidth))
+        {
+            _lastNotifiedWidth = width;
+            LayoutWidthChanged?.Invoke();
+        }
+    }
+
+    private void OnGoldLabelResized()
+    {
+        if (_goldResizeQueued || !GodotObject.IsInstanceValid(this) || !IsInsideTree())
+        {
+            return;
+        }
+
+        _goldResizeQueued = true;
+        CallDeferred(nameof(HandleGoldLabelResizedDeferred));
+    }
+
+    private void HandleGoldLabelResizedDeferred()
+    {
+        _goldResizeQueued = false;
+        if (GodotObject.IsInstanceValid(this) && IsInsideTree() && Visible)
+        {
+            NotifyLayoutWidthChanged();
+        }
     }
 
     private static float ComputeReservedPotionZoneWidth(int slotCapacity)
@@ -234,20 +306,80 @@ public sealed partial class TeammateResourceBar : HBoxContainer
         _player.PotionDiscarded += OnPotionChanged;
         _player.UsedPotionRemoved += OnPotionChanged;
         _player.MaxPotionCountChanged += OnMaxPotionCountChanged;
+
+        PlayerSyncPatch.PlayerSynced += OnPlayerSynced;
+
+        if (RunManager.Instance != null)
+        {
+            RunManager.Instance.RoomEntered += OnRoomEntered;
+            _subscribedRoomEntered = true;
+
+            if (RunManager.Instance.RunLobby is { } lobby)
+            {
+                _subscribedLobby = lobby;
+                _subscribedLobby.PlayerRejoined += OnPlayerRejoined;
+            }
+        }
     }
 
     private void Unsubscribe()
     {
-        if (_player == null)
+        if (_player != null)
         {
-            return;
+            _player.GoldChanged -= OnGoldChanged;
+            _player.PotionProcured -= OnPotionChanged;
+            _player.PotionDiscarded -= OnPotionChanged;
+            _player.UsedPotionRemoved -= OnPotionChanged;
+            _player.MaxPotionCountChanged -= OnMaxPotionCountChanged;
         }
 
-        _player.GoldChanged -= OnGoldChanged;
-        _player.PotionProcured -= OnPotionChanged;
-        _player.PotionDiscarded -= OnPotionChanged;
-        _player.UsedPotionRemoved -= OnPotionChanged;
-        _player.MaxPotionCountChanged -= OnMaxPotionCountChanged;
+        PlayerSyncPatch.PlayerSynced -= OnPlayerSynced;
+
+        if (_subscribedRoomEntered && RunManager.Instance != null)
+        {
+            RunManager.Instance.RoomEntered -= OnRoomEntered;
+        }
+        _subscribedRoomEntered = false;
+
+        if (_subscribedLobby != null)
+        {
+            _subscribedLobby.PlayerRejoined -= OnPlayerRejoined;
+            _subscribedLobby = null;
+        }
+    }
+
+    private void OnPlayerRejoined(RunLobbyPlayer rejoined)
+    {
+        if (_player != null && rejoined.id == _player.NetId && IsInsideTree())
+        {
+            CallDeferred(nameof(RefreshAfterSyncDeferred));
+        }
+    }
+
+    private void OnPlayerSynced(Player syncedPlayer)
+    {
+        if (_player != null && syncedPlayer == _player && IsInsideTree())
+        {
+            CallDeferred(nameof(RefreshAfterSyncDeferred));
+        }
+    }
+
+    private void OnRoomEntered()
+    {
+        if (_player != null && IsInsideTree())
+        {
+            CallDeferred(nameof(RefreshAfterSyncDeferred));
+        }
+    }
+
+    private void RefreshAfterSyncDeferred()
+    {
+        if (GodotObject.IsInstanceValid(this) && IsInsideTree() && Visible)
+        {
+            RefreshGold(animate: false);
+            bool potionsLayoutChanged = RefreshPotions(animateNewPotions: false);
+            NotifyLayoutWidthChanged(force: potionsLayoutChanged);
+        }
     }
 
     private void OnGoldChanged()
@@ -255,7 +387,7 @@ public sealed partial class TeammateResourceBar : HBoxContainer
         if (IsInsideTree() && Visible)
         {
             RefreshGold(animate: true);
-            LayoutWidthChanged?.Invoke();
+            NotifyLayoutWidthChanged();
         }
     }
 
@@ -279,8 +411,8 @@ public sealed partial class TeammateResourceBar : HBoxContainer
     {
         if (GodotObject.IsInstanceValid(this) && IsInsideTree() && Visible)
         {
-            RefreshPotions(animateNewPotions: true);
-            LayoutWidthChanged?.Invoke();
+            bool changed = RefreshPotions(animateNewPotions: true);
+            NotifyLayoutWidthChanged(force: changed);
         }
     }
 
@@ -335,7 +467,7 @@ public sealed partial class TeammateResourceBar : HBoxContainer
             {
                 _goldLabel.Text = targetGold.ToString();
             }
-            LayoutWidthChanged?.Invoke();
+            NotifyLayoutWidthChanged();
         }));
 
         _goldScaleTween?.Kill();
@@ -400,27 +532,42 @@ public sealed partial class TeammateResourceBar : HBoxContainer
         }));
     }
 
-    private void RefreshPotions(bool animateNewPotions)
+    private bool RefreshPotions(bool animateNewPotions)
     {
         if (_player == null || !GodotObject.IsInstanceValid(_potionContainer))
         {
-            return;
+            return false;
         }
-
-        var previousSet = new HashSet<PotionModel>(ReferenceEqualityComparer.Instance);
-        foreach (PotionModel prev in _previousPotionSnapshot)
-        {
-            previousSet.Add(prev);
-        }
-
-        ClearPotionNodes();
 
         var ownedPotions = new List<PotionModel>();
+        var ownedSet = new HashSet<PotionModel>(ReferenceEqualityComparer.Instance);
         foreach (PotionModel? p in _player.PotionSlots)
         {
-            if (p != null)
+            if (p != null && ownedSet.Add(p))
             {
                 ownedPotions.Add(p);
+            }
+        }
+
+        bool layoutChanged = false;
+
+        // Remove only potions that are no longer owned (preserving existing nodes, animations, and HoverTips)
+        var toRemove = new List<PotionModel>();
+        foreach (KeyValuePair<PotionModel, Control> kvp in _potionNodesByModel)
+        {
+            if (!ownedSet.Contains(kvp.Key) || !GodotObject.IsInstanceValid(kvp.Value))
+            {
+                toRemove.Add(kvp.Key);
+            }
+        }
+
+        foreach (PotionModel removedModel in toRemove)
+        {
+            if (_potionNodesByModel.Remove(removedModel, out Control? node) && GodotObject.IsInstanceValid(node))
+            {
+                NHoverTipSet.Remove(node);
+                node.QueueFree();
+                layoutChanged = true;
             }
         }
 
@@ -430,66 +577,95 @@ public sealed partial class TeammateResourceBar : HBoxContainer
         float zoneWidth = ComputeReservedPotionZoneWidth(reservedSlots);
         if (GodotObject.IsInstanceValid(_potionZone))
         {
-            _potionZone.CustomMinimumSize = new Vector2(zoneWidth, PotionIconSize + 4f);
-            _potionZone.Size = _potionZone.CustomMinimumSize;
+            Vector2 nextMinSize = new(zoneWidth, PotionIconSize + 4f);
+            if (!_potionZone.CustomMinimumSize.IsEqualApprox(nextMinSize))
+            {
+                _potionZone.CustomMinimumSize = nextMinSize;
+                _potionZone.Size = nextMinSize;
+                layoutChanged = true;
+            }
         }
 
-        foreach (PotionModel potion in ownedPotions)
+        _potionNodes.Clear();
+        for (int i = 0; i < ownedPotions.Count; i++)
         {
-            bool isNewlyAdded = animateNewPotions && _hasInitializedPotions && !previousSet.Contains(potion);
-            Control potionNode = CreatePotionIconNode(potion, isNewlyAdded);
-            _potionContainer.AddChild(potionNode);
+            PotionModel potion = ownedPotions[i];
+            Control potionNode;
+            if (_potionNodesByModel.TryGetValue(potion, out Control? existing) && GodotObject.IsInstanceValid(existing))
+            {
+                potionNode = existing;
+                potionNode.MouseFilter = _isInteractable ? MouseFilterEnum.Stop : MouseFilterEnum.Ignore;
+            }
+            else
+            {
+                bool isNewlyAdded = animateNewPotions && _hasInitializedPotions;
+                potionNode = CreatePotionIconNode(potion, isNewlyAdded);
+                _potionContainer.AddChild(potionNode);
+                _potionNodesByModel[potion] = potionNode;
+                layoutChanged = true;
+            }
+
+            if (potionNode.GetParent() == _potionContainer && potionNode.GetIndex() != i)
+            {
+                _potionContainer.MoveChild(potionNode, i);
+            }
+
             _potionNodes.Add(potionNode);
         }
 
-        _previousPotionSnapshot.Clear();
-        _previousPotionSnapshot.AddRange(ownedPotions);
         _hasInitializedPotions = true;
+        return layoutChanged;
     }
 
-    private static Control CreatePotionIconNode(PotionModel potion, bool animateDropIn)
+    private Control CreatePotionIconNode(PotionModel potion, bool animateDropIn)
     {
         var holder = new Control
         {
             CustomMinimumSize = new Vector2(PotionIconSize, PotionIconSize),
+            Size = new Vector2(PotionIconSize, PotionIconSize),
             SizeFlagsVertical = SizeFlags.ShrinkCenter,
-            MouseFilter = MouseFilterEnum.Stop,
+            MouseFilter = _isInteractable ? MouseFilterEnum.Stop : MouseFilterEnum.Ignore,
             MouseDefaultCursorShape = CursorShape.Help,
             ClipContents = false
         };
 
         var visual = new Control
         {
+            CustomMinimumSize = new Vector2(PotionIconSize, PotionIconSize),
             Size = new Vector2(PotionIconSize, PotionIconSize),
             PivotOffset = new Vector2(PotionIconSize * 0.5f, PotionIconSize * 0.5f),
             MouseFilter = MouseFilterEnum.Ignore
         };
-        visual.SetAnchorsPreset(LayoutPreset.FullRect);
         holder.AddChild(visual);
+        visual.SetAnchorsAndOffsetsPreset(LayoutPreset.FullRect);
 
         Texture2D? outlineTex = potion.Outline;
         if (outlineTex != null)
         {
             var outline = new TextureRect
             {
-                Texture = outlineTex,
                 ExpandMode = TextureRect.ExpandModeEnum.IgnoreSize,
                 StretchMode = TextureRect.StretchModeEnum.KeepAspectCentered,
+                Texture = outlineTex,
+                CustomMinimumSize = new Vector2(PotionIconSize, PotionIconSize),
                 MouseFilter = MouseFilterEnum.Ignore
             };
-            outline.SetAnchorsPreset(LayoutPreset.FullRect);
             visual.AddChild(outline);
+            outline.SetAnchorsAndOffsetsPreset(LayoutPreset.FullRect);
+            outline.Size = new Vector2(PotionIconSize, PotionIconSize);
         }
 
         var image = new TextureRect
         {
-            Texture = potion.Image,
             ExpandMode = TextureRect.ExpandModeEnum.IgnoreSize,
             StretchMode = TextureRect.StretchModeEnum.KeepAspectCentered,
+            Texture = potion.Image,
+            CustomMinimumSize = new Vector2(PotionIconSize, PotionIconSize),
             MouseFilter = MouseFilterEnum.Ignore
         };
-        image.SetAnchorsPreset(LayoutPreset.FullRect);
         visual.AddChild(image);
+        image.SetAnchorsAndOffsetsPreset(LayoutPreset.FullRect);
+        image.Size = new Vector2(PotionIconSize, PotionIconSize);
 
         if (animateDropIn)
         {
@@ -529,13 +705,26 @@ public sealed partial class TeammateResourceBar : HBoxContainer
 
         void OnEnter()
         {
-            if (!GodotObject.IsInstanceValid(holder) || !holder.IsInsideTree())
+            if (!GodotObject.IsInstanceValid(holder)
+                || !holder.IsInsideTree()
+                || !holder.IsVisibleInTree()
+                || !_isInteractable
+                || NHoverTipSet.shouldBlockHoverTips
+                || MultiplayerHudGuard.IsHudObscuredOrHidden())
             {
                 return;
             }
 
-            NHoverTipSet? tipSet = NHoverTipSet.CreateAndShow(holder, potion.HoverTips, HoverTipAlignment.Right);
-            tipSet?.SetGlobalPosition(holder.GlobalPosition + new Vector2(holder.Size.X + 10f, 0f));
+            NHoverTipSet? tipSet = NHoverTipSet.CreateAndShow(holder, potion.HoverTips, HoverTipAlignment.None);
+            if (tipSet != null)
+            {
+                float stripRightX = GodotObject.IsInstanceValid(_potionContainer)
+                    ? _potionContainer.GlobalPosition.X + _potionContainer.Size.X
+                    : holder.GlobalPosition.X + holder.Size.X;
+                float anchorWidth = Math.Max(holder.Size.X, stripRightX - holder.GlobalPosition.X) + 8f;
+                Rect2 holderRect = new(holder.GlobalPosition, new Vector2(anchorWidth, holder.Size.Y));
+                tipSet.SetAlignment(holderRect, HoverTipAlignment.Right);
+            }
         }
 
         void OnExit()
@@ -570,6 +759,7 @@ public sealed partial class TeammateResourceBar : HBoxContainer
         }
 
         _potionNodes.Clear();
+        _potionNodesByModel.Clear();
     }
 
     private static Texture2D? ResolveGoldIcon()

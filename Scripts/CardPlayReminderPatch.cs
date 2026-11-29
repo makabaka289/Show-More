@@ -4,6 +4,7 @@ using MegaCrit.Sts2.Core.Combat;
 using MegaCrit.Sts2.Core.Context;
 using MegaCrit.Sts2.Core.Entities.Cards;
 using MegaCrit.Sts2.Core.Entities.Creatures;
+using MegaCrit.Sts2.Core.Entities.Players;
 using MegaCrit.Sts2.Core.Models;
 using MegaCrit.Sts2.Core.Nodes.Multiplayer;
 using STS2RitsuLib.Patching.Models;
@@ -17,30 +18,88 @@ namespace CardReminder.Scripts;
 internal static class ReminderTurnState
 {
     private static int _lastRemindedRound = -1;
-    private static string _lastRemindedSignature = string.Empty;
+    private static int _lastRemindedPlayerTurn = -1;
+    private static readonly HashSet<string> RemindedDebuffKeys = new(StringComparer.OrdinalIgnoreCase);
+    private static CardModel? _lastInterceptedCard;
 
     public static void Reset()
     {
         _lastRemindedRound = -1;
-        _lastRemindedSignature = string.Empty;
+        _lastRemindedPlayerTurn = -1;
+        RemindedDebuffKeys.Clear();
+        _lastInterceptedCard = null;
         PlayCardDebuffReminder.DismissActive();
     }
 
-    public static bool ShouldRemind(int roundNumber, string signature)
+    public static bool ShouldRemind(
+        int roundNumber,
+        int playerTurnNumber,
+        CardModel playedCard,
+        IReadOnlyList<TeammateDebuffSummary> teammates)
     {
-        if (string.IsNullOrEmpty(signature))
+        if (teammates.Count == 0)
         {
             return false;
         }
 
-        return _lastRemindedRound != roundNumber || !string.Equals(_lastRemindedSignature, signature, StringComparison.Ordinal);
+        if (_lastRemindedRound != roundNumber || _lastRemindedPlayerTurn != playerTurnNumber)
+        {
+            _lastRemindedRound = roundNumber;
+            _lastRemindedPlayerTurn = playerTurnNumber;
+            RemindedDebuffKeys.Clear();
+            _lastInterceptedCard = null;
+        }
+
+        // Strictly guarantee that immediately re-playing the intercepted card always goes through
+        // even if teammates concurrently played/drew cards in 4P multiplayer.
+        if (ReferenceEquals(playedCard, _lastInterceptedCard))
+        {
+            _lastInterceptedCard = null;
+            return false;
+        }
+
+        // Only remind again if there is at least one (teammate, debuff) pair not yet reminded this turn.
+        foreach (TeammateDebuffSummary teammate in teammates)
+        {
+            foreach (DebuffInfo debuff in teammate.Debuffs)
+            {
+                string key = BuildDebuffKey(teammate.Player.NetId, debuff.PowerId);
+                if (!RemindedDebuffKeys.Contains(key))
+                {
+                    return true;
+                }
+            }
+        }
+
+        return false;
     }
 
-    public static void MarkReminded(int roundNumber, string signature)
+    public static void MarkReminded(
+        int roundNumber,
+        int playerTurnNumber,
+        CardModel playedCard,
+        IReadOnlyList<TeammateDebuffSummary> teammates,
+        bool intercepted)
     {
-        _lastRemindedRound = roundNumber;
-        _lastRemindedSignature = signature;
+        if (_lastRemindedRound != roundNumber || _lastRemindedPlayerTurn != playerTurnNumber)
+        {
+            _lastRemindedRound = roundNumber;
+            _lastRemindedPlayerTurn = playerTurnNumber;
+            RemindedDebuffKeys.Clear();
+        }
+
+        foreach (TeammateDebuffSummary teammate in teammates)
+        {
+            foreach (DebuffInfo debuff in teammate.Debuffs)
+            {
+                RemindedDebuffKeys.Add(BuildDebuffKey(teammate.Player.NetId, debuff.PowerId));
+            }
+        }
+
+        _lastInterceptedCard = intercepted ? playedCard : null;
     }
+
+    private static string BuildDebuffKey(ulong netId, string powerId) => $"{netId}:{powerId}";
 }
 
 /// <summary>
@@ -98,16 +157,17 @@ public sealed class CardPlayReminderPatch : IPatchMethod
                 owner,
                 target,
                 CardReminderSettings.ReminderOnlyPlayableDebuffs,
-                out string signature);
+                playedCard: __instance);
 
-            if (teammates.Count == 0 || !ReminderTurnState.ShouldRemind(combatState.RoundNumber, signature))
+            int playerTurnNumber = owner.PlayerCombatState?.TurnNumber ?? 0;
+            if (teammates.Count == 0 || !ReminderTurnState.ShouldRemind(combatState.RoundNumber, playerTurnNumber, __instance, teammates))
             {
                 return true;
             }
 
-            ReminderTurnState.MarkReminded(combatState.RoundNumber, signature);
-
             bool intercept = CardReminderSettings.InterceptFirstPlayOnReminder;
+            ReminderTurnState.MarkReminded(combatState.RoundNumber, playerTurnNumber, __instance, teammates, intercept);
+
             PlayCardDebuffReminder.Show(teammates, intercept);
 
             if (intercept)
@@ -170,5 +230,35 @@ public sealed class SuppressVanillaPotionObtainedAnimPatch : IPatchMethod
     public static bool Prefix()
     {
         return !CardReminderSettings.ShowGoldAndPotions;
+    }
+}
+
+/// <summary>
+/// Notifies teammate resource bars when Player.SyncWithSerializedPlayer silently reloads potions/gold
+/// after reconnection or multiplayer state synchronization.
+/// </summary>
+public sealed class PlayerSyncPatch : IPatchMethod
+{
+    public static event Action<Player>? PlayerSynced;
+
+    public static string PatchId => "card_reminder_player_sync";
+
+    public static string Description => "Sync teammate resource bar after Player.SyncWithSerializedPlayer";
+
+    public static bool IsCritical => false;
+
+    public static ModPatchTarget[] GetTargets() =>
+        [new(typeof(Player), nameof(Player.SyncWithSerializedPlayer), ignoreIfMissing: true)];
+
+    public static void Postfix(Player __instance)
+    {
+        try
+        {
+            PlayerSynced?.Invoke(__instance);
+        }
+        catch (Exception ex)
+        {
+            Entry.Logger.Warn($"[PlayerSyncPatch] Error notifying sync: {ex.Message}");
+        }
     }
 }

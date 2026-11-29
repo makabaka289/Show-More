@@ -24,11 +24,62 @@ public sealed partial class TeammateCardTray : Control
     private int _hoveredSlotCount;
     private Tween? _trayFadeTween;
     private double _nextEnterScheduleSec;
+    private bool _isObscured;
+    private bool _wantsVisible;
+    private float _currentScale = 0.26f;
+    private float _targetGlobalX;
+    private bool _hasTargetGlobalX;
 
     public event Action<float>? TrayHeightChanged;
     public event Action<bool>? AnyCardHoverChanged;
 
     public float CurrentTrayHeight { get; private set; }
+
+    public bool IsObscured => _isObscured;
+
+    public void SetObscured(bool obscured)
+    {
+        if (_isObscured == obscured)
+        {
+            return;
+        }
+
+        _isObscured = obscured;
+        if (obscured)
+        {
+            _trayFadeTween?.Kill();
+            Visible = false;
+            foreach (TeammateCardSlot slot in _activeSlots)
+            {
+                if (GodotObject.IsInstanceValid(slot))
+                {
+                    slot.SetInteractable(false);
+                }
+            }
+
+            if (_hoveredSlotCount > 0)
+            {
+                _hoveredSlotCount = 0;
+                AnyCardHoverChanged?.Invoke(false);
+            }
+        }
+        else
+        {
+            foreach (TeammateCardSlot slot in _activeSlots)
+            {
+                if (GodotObject.IsInstanceValid(slot))
+                {
+                    slot.SetInteractable(true);
+                }
+            }
+
+            if (_wantsVisible && _activeSlots.Count > 0)
+            {
+                Visible = true;
+                Modulate = Colors.White;
+            }
+        }
+    }
 
     public override void _Ready()
     {
@@ -52,11 +103,18 @@ public sealed partial class TeammateCardTray : Control
         base._ExitTree();
     }
 
-    public void UpdateCards(Player? player, bool visibleInCombat)
+    public void UpdateCards(Player? player, bool visibleInCombat, float cardScale, float? targetTrayGlobalX = null)
     {
         if (!IsNodeReady())
         {
             return;
+        }
+
+        _currentScale = cardScale;
+        if (targetTrayGlobalX.HasValue)
+        {
+            _targetGlobalX = targetTrayGlobalX.Value;
+            _hasTargetGlobalX = true;
         }
 
         IReadOnlyList<CardModel>? handCards = visibleInCombat
@@ -65,19 +123,26 @@ public sealed partial class TeammateCardTray : Control
 
         if (!visibleInCombat)
         {
+            _wantsVisible = false;
             FadeOutAndHide(clearHeight: true);
             return;
         }
 
         if (handCards == null || handCards.Count == 0)
         {
+            _wantsVisible = false;
             // During turn-end flush, animate cards out smoothly without collapsing combat row height
             AnimateAllCardsOut();
             return;
         }
 
+        _wantsVisible = true;
         _trayFadeTween?.Kill();
-        if (!Visible)
+        if (_isObscured)
+        {
+            Visible = false;
+        }
+        else if (!Visible)
         {
             Visible = true;
             Modulate = new Color(1f, 1f, 1f, 0f);
@@ -94,13 +159,13 @@ public sealed partial class TeammateCardTray : Control
                 .SetEase(Tween.EaseType.Out);
         }
 
-        float scale = CardReminderSettings.CardScale;
+        float scale = cardScale;
         Vector2 slotSize = NCard.defaultSize * scale;
-        float gap = ComputeSingleRowGap(handCards.Count, slotSize.X);
+        float gap = ComputeSingleRowGap(handCards.Count, slotSize.X, targetTrayGlobalX);
         _row.AddThemeConstantOverride("separation", Mathf.RoundToInt(gap));
 
         float rowWidth = handCards.Count * slotSize.X + Math.Max(0, handCards.Count - 1) * gap + 8f;
-        float totalHeight = slotSize.Y + 6f;
+        float totalHeight = slotSize.Y + 4f;
 
         _row.CustomMinimumSize = new Vector2(rowWidth, totalHeight);
         _row.Size = new Vector2(rowWidth, totalHeight);
@@ -142,6 +207,7 @@ public sealed partial class TeammateCardTray : Control
             CardModel card = handCards[i];
             if (_slotsByModel.TryGetValue(card, out TeammateCardSlot? existing) && GodotObject.IsInstanceValid(existing) && !existing.IsExiting)
             {
+                existing.SetInteractable(!_isObscured);
                 existing.SetCard(card, scale);
                 orderedSlots.Add(existing);
             }
@@ -151,13 +217,17 @@ public sealed partial class TeammateCardTray : Control
                 {
                     HoverStateChanged = OnSlotHoverChanged
                 };
+                created.SetInteractable(!_isObscured);
                 created.SetCard(card, scale);
                 _row.AddChild(created);
 
-                double startSec = Math.Max(nowSec, _nextEnterScheduleSec);
-                double delay = Math.Clamp(startSec - nowSec, 0.0, 0.65);
-                _nextEnterScheduleSec = startSec + SequentialStaggerSeconds;
-                created.PlayEnterAnimation(delay);
+                if (!_isObscured)
+                {
+                    double startSec = Math.Max(nowSec, _nextEnterScheduleSec);
+                    double delay = Math.Clamp(startSec - nowSec, 0.0, 0.65);
+                    _nextEnterScheduleSec = startSec + SequentialStaggerSeconds;
+                    created.PlayEnterAnimation(delay);
+                }
 
                 _slotsByModel[card] = created;
                 orderedSlots.Add(created);
@@ -180,6 +250,28 @@ public sealed partial class TeammateCardTray : Control
         SetTrayHeight(totalHeight);
     }
 
+    public void UpdateAvailableWidth(float targetTrayGlobalX)
+    {
+        _targetGlobalX = targetTrayGlobalX;
+        _hasTargetGlobalX = true;
+
+        if (!IsNodeReady() || _activeSlots.Count == 0)
+        {
+            return;
+        }
+
+        Vector2 slotSize = NCard.defaultSize * _currentScale;
+        float gap = ComputeSingleRowGap(_activeSlots.Count, slotSize.X, targetTrayGlobalX);
+        _row.AddThemeConstantOverride("separation", Mathf.RoundToInt(gap));
+
+        float rowWidth = _activeSlots.Count * slotSize.X + Math.Max(0, _activeSlots.Count - 1) * gap + 8f;
+        float totalHeight = slotSize.Y + 4f;
+        _row.CustomMinimumSize = new Vector2(rowWidth, totalHeight);
+        _row.Size = new Vector2(rowWidth, totalHeight);
+        CustomMinimumSize = new Vector2(rowWidth, totalHeight);
+        Size = new Vector2(rowWidth, totalHeight);
+    }
+
     public void RefreshCardVisuals()
     {
         if (!Visible || _activeSlots.Count == 0)
@@ -200,7 +292,7 @@ public sealed partial class TeammateCardTray : Control
     /// Keeps all cards on one single row; when >5 cards, gently tightens gap (or slightly overlaps
     /// only if needed to fit inside the visible viewport width).
     /// </summary>
-    private float ComputeSingleRowGap(int cardCount, float slotWidth)
+    private float ComputeSingleRowGap(int cardCount, float slotWidth, float? targetTrayGlobalX = null)
     {
         if (cardCount <= 1)
         {
@@ -214,10 +306,11 @@ public sealed partial class TeammateCardTray : Control
         }
 
         Rect2 visibleRect = GetCanvasTransform().AffineInverse() * GetViewportRect();
-        float availableWidth = visibleRect.End.X - GlobalPosition.X - 24f;
+        float trayGlobalX = targetTrayGlobalX ?? (_hasTargetGlobalX ? _targetGlobalX : GlobalPosition.X);
+        float availableWidth = visibleRect.End.X - trayGlobalX - 24f;
         if (availableWidth <= slotWidth)
         {
-            return preferredGap;
+            return -slotWidth * 0.45f;
         }
 
         float neededWidth = cardCount * slotWidth + (cardCount - 1) * preferredGap;
@@ -259,13 +352,11 @@ public sealed partial class TeammateCardTray : Control
 
     private void DetachAndAnimateExit(TeammateCardSlot slot)
     {
+        slot.ClearHoverBeforeDetach();
         slot.HoverStateChanged = null;
         if (slot.GetParent() == _row)
         {
-            Vector2 posInTray = slot.Position + _row.Position;
-            _row.RemoveChild(slot);
-            AddChild(slot);
-            slot.Position = posInTray;
+            slot.ReparentPreservingCard(this);
             slot.ZIndex = 0;
         }
         slot.PlayExitAndFree();
@@ -336,6 +427,7 @@ public sealed partial class TeammateCardTray : Control
         {
             if (GodotObject.IsInstanceValid(slot))
             {
+                slot.ClearHoverBeforeDetach();
                 slot.HoverStateChanged = null;
                 slot.QueueFree();
             }

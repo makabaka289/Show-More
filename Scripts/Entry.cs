@@ -41,6 +41,7 @@ public static class Entry
         patcher.RegisterPatch<CardPlayReminderPatch>();
         patcher.RegisterPatch<PlayerStateHitboxPatch>();
         patcher.RegisterPatch<SuppressVanillaPotionObtainedAnimPatch>();
+        patcher.RegisterPatch<PlayerSyncPatch>();
         if (!patcher.PatchAll())
         {
             Logger.Warn("Some non-critical patches failed to apply.");
