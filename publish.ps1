@@ -294,6 +294,9 @@ function Publish-ToNexus {
         $putReq = New-Object System.Net.Http.HttpRequestMessage([System.Net.Http.HttpMethod]::Put, $presignedUrl)
         $byteContent = New-Object System.Net.Http.ByteArrayContent(, $zipBytes)
         $byteContent.Headers.ContentMD5 = $md5Bytes
+        if ($presignedUrl -match "X-Amz-SignedHeaders=[^&]*content-disposition") {
+            $byteContent.Headers.TryAddWithoutValidation("Content-Disposition", "attachment; filename=`"$($zipInfo.Name)`"") | Out-Null
+        }
         if ($presignedUrl -match "X-Amz-SignedHeaders=[^&]*content-type") {
             $byteContent.Headers.ContentType = [System.Net.Http.Headers.MediaTypeHeaderValue]::Parse("application/octet-stream")
         }
