@@ -6,6 +6,7 @@ using MegaCrit.Sts2.Core.Context;
 using MegaCrit.Sts2.Core.Entities.Multiplayer;
 using MegaCrit.Sts2.Core.Entities.Players;
 using MegaCrit.Sts2.Core.Models;
+using MegaCrit.Sts2.Core.Models.Characters;
 using MegaCrit.Sts2.Core.Multiplayer.Game.Lobby;
 using MegaCrit.Sts2.Core.Nodes;
 using MegaCrit.Sts2.Core.Nodes.Cards;
@@ -38,6 +39,7 @@ public sealed partial class TeammatePlayerStateAttachment : Node
     private Player? _player;
     private NHealthBar? _healthBar;
     private HBoxContainer? _topContainer;
+    private Control? _starContainer;
     private Control? _selectionReticle;
 
     private TeammateResourceBar? _resourceBar;
@@ -51,6 +53,10 @@ public sealed partial class TeammatePlayerStateAttachment : Node
 
     private Vector2 _baseMinSize;
     private float _headerHeight;
+    private float _lockedResourceBarRightEdge;
+    private bool _reserveStarSlot;
+    private bool _subscribedTopContainerResized;
+    private bool _subscribedResourceBarResized;
     private bool _refreshQueued;
     private bool _isCardHovered;
     private Tween? _trayPosTween;
@@ -70,10 +76,15 @@ public sealed partial class TeammatePlayerStateAttachment : Node
         _playerState = playerState;
         _player = playerState.Player;
         _topContainer = playerState.GetNodeOrNull<HBoxContainer>("TopInfoContainer");
+        _starContainer = playerState.GetNodeOrNull<Control>("%StarCountContainer")
+            ?? _topContainer?.GetNodeOrNull<Control>("StarCountContainer");
         _healthBar = playerState.GetNodeOrNull<NHealthBar>("%HealthBar")
             ?? playerState.GetNodeOrNull<NHealthBar>("HealthBar");
         _selectionReticle = playerState.GetNodeOrNull<Control>("SelectionReticle")
             ?? playerState.GetNodeOrNull<Control>("%SelectionReticle");
+        _lockedResourceBarRightEdge = 0f;
+        _reserveStarSlot = _player?.Character is Regent
+            || (_starContainer != null && GodotObject.IsInstanceValid(_starContainer) && _starContainer.Visible);
 
         _baseMinSize = playerState.CustomMinimumSize;
         if (_baseMinSize.Y < 24f)
@@ -103,8 +114,6 @@ public sealed partial class TeammatePlayerStateAttachment : Node
 
         if (_resourceBar != null && GodotObject.IsInstanceValid(_resourceBar))
         {
-            _resourceBar.LayoutWidthChanged -= OnResourceBarWidthChanged;
-            _resourceBar.Resized -= OnResourceBarWidthChanged;
             _resourceBar.QueueFree();
         }
         _resourceBar = null;
@@ -145,6 +154,7 @@ public sealed partial class TeammatePlayerStateAttachment : Node
         };
         _resourceBar.LayoutWidthChanged += OnResourceBarWidthChanged;
         _resourceBar.Resized += OnResourceBarWidthChanged;
+        _subscribedResourceBarResized = true;
 
         // Place _resourceBar as a direct child of _playerState AFTER Hitbox and SelectionReticle
         // so vanilla UpdateSelectionReticleWidth() never stretches Hitbox over potions,
@@ -154,6 +164,7 @@ public sealed partial class TeammatePlayerStateAttachment : Node
         if (_topContainer != null && GodotObject.IsInstanceValid(_topContainer))
         {
             _topContainer.Resized += OnTopContainerResized;
+            _subscribedTopContainerResized = true;
         }
 
         _resourceBar.Bind(_player);
@@ -275,16 +286,18 @@ public sealed partial class TeammatePlayerStateAttachment : Node
             _subscribedLobby = null;
         }
 
-        if (_topContainer != null && GodotObject.IsInstanceValid(_topContainer))
+        if (_subscribedTopContainerResized && _topContainer != null && GodotObject.IsInstanceValid(_topContainer))
         {
             _topContainer.Resized -= OnTopContainerResized;
         }
+        _subscribedTopContainerResized = false;
 
-        if (_resourceBar != null && GodotObject.IsInstanceValid(_resourceBar))
+        if (_subscribedResourceBarResized && _resourceBar != null && GodotObject.IsInstanceValid(_resourceBar))
         {
             _resourceBar.LayoutWidthChanged -= OnResourceBarWidthChanged;
             _resourceBar.Resized -= OnResourceBarWidthChanged;
         }
+        _subscribedResourceBarResized = false;
 
         UnbindCombatState();
     }
@@ -527,21 +540,31 @@ public sealed partial class TeammatePlayerStateAttachment : Node
             return;
         }
 
-        float nativeTopRight = ResolveNativeTopRightEdge(_playerState);
-        float barHeight = Math.Max(_resourceBar.Size.Y, _resourceBar.GetCombinedMinimumSize().Y);
-        if (barHeight <= 0f)
+        float reservedTopRight = ResolveReservedTopRightEdge(_playerState);
+        float barHeight = _resourceBar.GetCombinedMinimumSize().Y;
+        if (!float.IsFinite(barHeight) || barHeight <= 0f)
         {
-            barHeight = 26f;
+            barHeight = 30f;
         }
 
-        float barY = 6f;
+        float topPosY = 6f;
+        float topHeight = 32f;
         if (_topContainer != null && GodotObject.IsInstanceValid(_topContainer))
         {
-            float topHeight = Math.Max(_topContainer.Size.Y, _topContainer.GetCombinedMinimumSize().Y);
-            barY = _topContainer.Position.Y + Math.Max(0f, (topHeight - barHeight) * 0.5f);
+            topPosY = _topContainer.Position.Y;
+            float minTopHeight = _topContainer.GetCombinedMinimumSize().Y;
+            if (float.IsFinite(minTopHeight) && minTopHeight > topHeight)
+            {
+                topHeight = minTopHeight;
+            }
         }
 
-        _resourceBar.Position = new Vector2(nativeTopRight + ResourceBarGapRight, barY);
+        float barY = topPosY + Math.Max(0f, (topHeight - barHeight) * 0.5f);
+        Vector2 targetPos = new(MathF.Round(reservedTopRight + ResourceBarGapRight), MathF.Round(barY));
+        if (!_resourceBar.Position.IsEqualApprox(targetPos))
+        {
+            _resourceBar.Position = targetPos;
+        }
     }
 
     private float? PositionCardTray()
@@ -744,6 +767,83 @@ public sealed partial class TeammatePlayerStateAttachment : Node
         return 840f;
     }
 
+    /// <summary>
+    /// Computes a deterministic, monotonically locked right edge for TopInfoContainer by reserving
+    /// the full widths of native header icons (Nameplate, Energy, Card, optional Star, Spacers, Location)
+    /// from GetCombinedMinimumSize() rather than transient child.Visible / child.Position.X states.
+    /// This guarantees the Gold icon and Potions never shift horizontally at scene transitions
+    /// (e.g. when LocationContainer fades out after 0.4s or Energy/Card containers toggle).
+    /// </summary>
+    private float ResolveReservedTopRightEdge(NMultiplayerPlayerState playerState)
+    {
+        float maxAllowedRight = GetMaxAllowedRightEdge(playerState);
+
+        if (_starContainer != null && GodotObject.IsInstanceValid(_starContainer) && _starContainer.Visible)
+        {
+            _reserveStarSlot = true;
+        }
+
+        float reservedRight = 150f;
+        if (_topContainer != null && GodotObject.IsInstanceValid(_topContainer) && _topContainer.IsInsideTree())
+        {
+            float containerLocalX = _topContainer.Position.X;
+            float separation = Math.Max(0f, _topContainer.GetThemeConstant("separation"));
+            float totalWidth = 0f;
+            int includedCount = 0;
+
+            foreach (Control child in _topContainer.GetChildren().OfType<Control>())
+            {
+                if (ReferenceEquals(child, _resourceBar))
+                {
+                    continue;
+                }
+
+                string childName = child.Name;
+                bool alwaysReserve = childName is "NameplateLabel"
+                    or "Spacer1"
+                    or "EnergyCountContainer"
+                    or "CardCountContainer"
+                    or "Spacer2"
+                    or "LocationContainer";
+                bool reserveStar = _reserveStarSlot && childName == "StarCountContainer";
+
+                if (!alwaysReserve && !reserveStar && !child.Visible)
+                {
+                    continue;
+                }
+
+                float width = child.GetCombinedMinimumSize().X;
+                if (!float.IsFinite(width) || width <= 0f)
+                {
+                    continue;
+                }
+
+                width = Math.Min(width, maxAllowedRight);
+
+                if (includedCount > 0)
+                {
+                    totalWidth += separation;
+                }
+
+                totalWidth += width;
+                includedCount++;
+            }
+
+            float right = containerLocalX + totalWidth;
+            if (float.IsFinite(right))
+            {
+                reservedRight = Math.Clamp(right, 150f, maxAllowedRight);
+            }
+        }
+
+        if (reservedRight > _lockedResourceBarRightEdge)
+        {
+            _lockedResourceBarRightEdge = reservedRight;
+        }
+
+        return _lockedResourceBarRightEdge > 0f ? _lockedResourceBarRightEdge : reservedRight;
+    }
+
     private float ResolveNativeTopRightEdge(NMultiplayerPlayerState playerState)
     {
         float maxAllowedRight = GetMaxAllowedRightEdge(playerState);
@@ -752,6 +852,10 @@ public sealed partial class TeammatePlayerStateAttachment : Node
         if (_topContainer != null && GodotObject.IsInstanceValid(_topContainer) && _topContainer.IsInsideTree())
         {
             float containerLocalX = _topContainer.Position.X;
+            float separation = Math.Max(0f, _topContainer.GetThemeConstant("separation"));
+            float totalWidth = 0f;
+            int visibleCount = 0;
+
             foreach (Control child in _topContainer.GetChildren().OfType<Control>())
             {
                 if (!child.Visible || ReferenceEquals(child, _resourceBar))
@@ -759,17 +863,27 @@ public sealed partial class TeammatePlayerStateAttachment : Node
                     continue;
                 }
 
-                float width = Math.Max(child.Size.X, child.GetCombinedMinimumSize().X);
+                float width = child.GetCombinedMinimumSize().X;
                 if (!float.IsFinite(width) || width <= 0f)
                 {
                     continue;
                 }
 
-                float right = containerLocalX + child.Position.X + width;
-                if (float.IsFinite(right) && right > maxRight)
+                width = Math.Min(width, maxAllowedRight);
+
+                if (visibleCount > 0)
                 {
-                    maxRight = Math.Min(right, maxAllowedRight);
+                    totalWidth += separation;
                 }
+
+                totalWidth += width;
+                visibleCount++;
+            }
+
+            float right = containerLocalX + totalWidth;
+            if (float.IsFinite(right) && right > maxRight)
+            {
+                maxRight = Math.Min(right, maxAllowedRight);
             }
         }
 

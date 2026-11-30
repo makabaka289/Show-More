@@ -62,6 +62,7 @@ public sealed partial class TeammateResourceBar : HBoxContainer
         var divider = new Panel
         {
             CustomMinimumSize = new Vector2(1f, 14f),
+            SizeFlagsHorizontal = SizeFlags.ShrinkBegin,
             SizeFlagsVertical = SizeFlags.ShrinkCenter,
             MouseFilter = MouseFilterEnum.Ignore
         };
@@ -74,6 +75,7 @@ public sealed partial class TeammateResourceBar : HBoxContainer
         // Gold indicator inside a fixed-width zone so gold digit changes never push potions
         var goldBox = new HBoxContainer
         {
+            Name = "GoldBox",
             CustomMinimumSize = new Vector2(GoldAreaFixedWidth, 22f),
             SizeFlagsHorizontal = SizeFlags.ShrinkBegin,
             SizeFlagsVertical = SizeFlags.ShrinkCenter,
@@ -88,10 +90,13 @@ public sealed partial class TeammateResourceBar : HBoxContainer
         {
             var goldIcon = new TextureRect
             {
+                Name = "GoldIcon",
                 Texture = goldTexture,
                 CustomMinimumSize = new Vector2(18f, 18f),
+                Size = new Vector2(18f, 18f),
                 ExpandMode = TextureRect.ExpandModeEnum.IgnoreSize,
                 StretchMode = TextureRect.StretchModeEnum.KeepAspectCentered,
+                SizeFlagsHorizontal = SizeFlags.ShrinkBegin,
                 SizeFlagsVertical = SizeFlags.ShrinkCenter,
                 MouseFilter = MouseFilterEnum.Ignore
             };
@@ -102,6 +107,7 @@ public sealed partial class TeammateResourceBar : HBoxContainer
             var fallbackDot = new Panel
             {
                 CustomMinimumSize = new Vector2(12f, 12f),
+                SizeFlagsHorizontal = SizeFlags.ShrinkBegin,
                 SizeFlagsVertical = SizeFlags.ShrinkCenter,
                 MouseFilter = MouseFilterEnum.Ignore
             };
@@ -115,6 +121,8 @@ public sealed partial class TeammateResourceBar : HBoxContainer
         {
             Text = "0",
             VerticalAlignment = VerticalAlignment.Center,
+            SizeFlagsHorizontal = SizeFlags.ShrinkBegin,
+            SizeFlagsVertical = SizeFlags.ShrinkCenter,
             MouseFilter = MouseFilterEnum.Ignore
         };
         _goldLabel.AddThemeColorOverride("font_color", StsColors.gold);
@@ -619,57 +627,52 @@ public sealed partial class TeammateResourceBar : HBoxContainer
 
     private Control CreatePotionIconNode(PotionModel potion, bool animateDropIn)
     {
+        Vector2 iconSize = new(PotionIconSize, PotionIconSize);
+
         var holder = new Control
         {
-            CustomMinimumSize = new Vector2(PotionIconSize, PotionIconSize),
-            Size = new Vector2(PotionIconSize, PotionIconSize),
+            Name = "PotionHolder",
+            CustomMinimumSize = iconSize,
+            Size = iconSize,
+            SizeFlagsHorizontal = SizeFlags.ShrinkBegin,
             SizeFlagsVertical = SizeFlags.ShrinkCenter,
             MouseFilter = _isInteractable ? MouseFilterEnum.Stop : MouseFilterEnum.Ignore,
             MouseDefaultCursorShape = CursorShape.Help,
             ClipContents = false
         };
 
+        // Keep explicit TopLeft anchors (0,0,0,0) instead of FullRect so setting Position/Size
+        // before entering the SceneTree never inflates OffsetRight/OffsetBottom against an empty parent rect.
         var visual = new Control
         {
-            CustomMinimumSize = new Vector2(PotionIconSize, PotionIconSize),
-            Size = new Vector2(PotionIconSize, PotionIconSize),
-            PivotOffset = new Vector2(PotionIconSize * 0.5f, PotionIconSize * 0.5f),
+            Name = "PotionVisual",
+            Position = Vector2.Zero,
+            CustomMinimumSize = iconSize,
+            Size = iconSize,
+            PivotOffset = iconSize * 0.5f,
             MouseFilter = MouseFilterEnum.Ignore
         };
         holder.AddChild(visual);
-        visual.SetAnchorsAndOffsetsPreset(LayoutPreset.FullRect);
 
-        Texture2D? outlineTex = potion.Outline;
-        if (outlineTex != null)
-        {
-            var outline = new TextureRect
-            {
-                ExpandMode = TextureRect.ExpandModeEnum.IgnoreSize,
-                StretchMode = TextureRect.StretchModeEnum.KeepAspectCentered,
-                Texture = outlineTex,
-                CustomMinimumSize = new Vector2(PotionIconSize, PotionIconSize),
-                MouseFilter = MouseFilterEnum.Ignore
-            };
-            visual.AddChild(outline);
-            outline.SetAnchorsAndOffsetsPreset(LayoutPreset.FullRect);
-            outline.Size = new Vector2(PotionIconSize, PotionIconSize);
-        }
-
+        // Render only potion.Image without potion.Outline (removes white border around potion icons).
         var image = new TextureRect
         {
+            Name = "PotionImage",
             ExpandMode = TextureRect.ExpandModeEnum.IgnoreSize,
             StretchMode = TextureRect.StretchModeEnum.KeepAspectCentered,
             Texture = potion.Image,
-            CustomMinimumSize = new Vector2(PotionIconSize, PotionIconSize),
+            Position = Vector2.Zero,
+            CustomMinimumSize = iconSize,
+            Size = iconSize,
             MouseFilter = MouseFilterEnum.Ignore
         };
         visual.AddChild(image);
-        image.SetAnchorsAndOffsetsPreset(LayoutPreset.FullRect);
-        image.Size = new Vector2(PotionIconSize, PotionIconSize);
 
         if (animateDropIn)
         {
             visual.Position = new Vector2(0f, PotionDropStartOffsetY);
+            visual.Size = iconSize;
+            visual.PivotOffset = iconSize * 0.5f;
             visual.Modulate = new Color(1f, 1f, 1f, 0f);
             visual.Scale = new Vector2(0.85f, 0.85f);
             visual.ZIndex = 25;
@@ -681,6 +684,14 @@ public sealed partial class TeammateResourceBar : HBoxContainer
                 if (!GodotObject.IsInstanceValid(visual))
                 {
                     return;
+                }
+
+                visual.Size = iconSize;
+                visual.PivotOffset = iconSize * 0.5f;
+                if (GodotObject.IsInstanceValid(image))
+                {
+                    image.Position = Vector2.Zero;
+                    image.Size = iconSize;
                 }
 
                 Tween tween = visual.CreateTween().SetParallel();
@@ -697,7 +708,15 @@ public sealed partial class TeammateResourceBar : HBoxContainer
                 {
                     if (GodotObject.IsInstanceValid(visual))
                     {
+                        visual.Position = Vector2.Zero;
+                        visual.Size = iconSize;
+                        visual.Scale = Vector2.One;
                         visual.ZIndex = 0;
+                    }
+                    if (GodotObject.IsInstanceValid(image))
+                    {
+                        image.Position = Vector2.Zero;
+                        image.Size = iconSize;
                     }
                 }));
             }

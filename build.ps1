@@ -99,7 +99,25 @@ if ($Package) {
     }
     $zipPath = Join-Path $distRoot "CardReminder-$($manifest.version).zip"
     if (Test-Path $zipPath) { Remove-Item -LiteralPath $zipPath -Force }
-    Compress-Archive -LiteralPath $copied -DestinationPath $zipPath -Force
+    Add-Type -AssemblyName System.IO.Compression
+    Add-Type -AssemblyName System.IO.Compression.FileSystem
+    $zip = [System.IO.Compression.ZipFile]::Open($zipPath, [System.IO.Compression.ZipArchiveMode]::Create)
+    try {
+        foreach ($f in $files) {
+            $src = Join-Path $pkgDir $f
+            if (Test-Path -LiteralPath $src) {
+                [System.IO.Compression.ZipFileExtensions]::CreateEntryFromFile(
+                    $zip,
+                    $src,
+                    "CardReminder/$f",
+                    [System.IO.Compression.CompressionLevel]::Optimal
+                ) | Out-Null
+            }
+        }
+    }
+    finally {
+        $zip.Dispose()
+    }
     Write-Host "导出目录 : $pkgDir"
     Write-Host "导出压缩包: $zipPath"
 }

@@ -20,11 +20,13 @@ namespace CardReminder.Scripts;
 public sealed partial class TeammateCardSlot : Control
 {
     private const float HoverZoomFactor = 3.0f;
+    private const float DebuffBadgeIconSize = 17f;
+    private const float DebuffBadgeColumnWidth = 23f;
     private static readonly Color UnplayableDebuffTint = new(0.48f, 0.48f, 0.52f, 1.0f);
 
     private Control _visualRoot = null!;
     private Panel _highlightFrame = null!;
-    private HBoxContainer _debuffBadgeRow = null!;
+    private VBoxContainer _debuffBadgeColumn = null!;
     private NCard? _cardNode;
     private CardModel? _cardModel;
     private CardDebuffAnalysis _debuffAnalysis = CardDebuffAnalysis.None;
@@ -74,16 +76,16 @@ public sealed partial class TeammateCardSlot : Control
         };
         _visualRoot.AddChild(_highlightFrame);
 
-        _debuffBadgeRow = new HBoxContainer
+        _debuffBadgeColumn = new VBoxContainer
         {
-            Name = "DebuffBadgeRow",
+            Name = "DebuffBadgeColumn",
             Visible = false,
-            Alignment = BoxContainer.AlignmentMode.End,
+            Alignment = BoxContainer.AlignmentMode.Begin,
             MouseFilter = MouseFilterEnum.Ignore,
             ZIndex = 0
         };
-        _debuffBadgeRow.AddThemeConstantOverride("separation", 2);
-        _visualRoot.AddChild(_debuffBadgeRow);
+        _debuffBadgeColumn.AddThemeConstantOverride("separation", 2);
+        _visualRoot.AddChild(_debuffBadgeColumn);
 
         MouseEntered += OnMouseEntered;
         MouseExited += OnMouseExited;
@@ -313,10 +315,10 @@ public sealed partial class TeammateCardSlot : Control
         _highlightFrame.Size = frameSize;
         _highlightFrame.Position = -frameSize * 0.5f;
 
-        // Top-right corner of the card (right-aligned HBoxContainer hugging upper-right edge)
-        _debuffBadgeRow.Size = new Vector2(slotSize.X, 22f);
-        _debuffBadgeRow.CustomMinimumSize = new Vector2(slotSize.X, 20f);
-        _debuffBadgeRow.Position = new Vector2(-slotSize.X * 0.5f + 5f, -slotSize.Y * 0.5f - 6f);
+        // Top-right corner of the card (vertical VBoxContainer stacking debuff icons downward along right edge)
+        _debuffBadgeColumn.Size = new Vector2(DebuffBadgeColumnWidth, slotSize.Y);
+        _debuffBadgeColumn.CustomMinimumSize = new Vector2(DebuffBadgeColumnWidth, 0f);
+        _debuffBadgeColumn.Position = new Vector2(slotSize.X * 0.5f - DebuffBadgeColumnWidth + 5f, -slotSize.Y * 0.5f - 6f);
 
         if (_cardNode != null && GodotObject.IsInstanceValid(_cardNode))
         {
@@ -376,12 +378,13 @@ public sealed partial class TeammateCardSlot : Control
         _debuffAnalysis = DebuffAnalyzer.AnalyzeCard(card);
         _isPlayable = EvaluatePlayableByOwner(card);
 
-        bool hasDebuff = _debuffAnalysis.HasEnemyDebuff && _debuffAnalysis.PrimaryHighlightColor.HasValue;
-        Color? primaryColor = hasDebuff ? _debuffAnalysis.PrimaryHighlightColor : null;
-        string debuffSignature = hasDebuff ? BuildDebuffSignature(_debuffAnalysis) : string.Empty;
+        bool hasEnemyDebuff = _debuffAnalysis.HasEnemyDebuff && _debuffAnalysis.PrimaryHighlightColor.HasValue;
+        bool hasAnyDebuff = _debuffAnalysis.HasAnyDebuff;
+        Color? primaryColor = hasEnemyDebuff ? _debuffAnalysis.PrimaryHighlightColor : null;
+        string debuffSignature = hasAnyDebuff ? BuildDebuffSignature(_debuffAnalysis) : string.Empty;
 
         int vanillaGlowState = 0;
-        if (!hasDebuff)
+        if (!hasEnemyDebuff)
         {
             bool shouldGlowRed = card.ShouldGlowRed;
             bool shouldGlowGold = _isPlayable && card.ShouldGlowGold;
@@ -400,7 +403,7 @@ public sealed partial class TeammateCardSlot : Control
         }
 
         if (_hasVisualStateCache
-            && _cachedHasDebuff == hasDebuff
+            && _cachedHasDebuff == hasEnemyDebuff
             && _cachedIsPlayable == _isPlayable
             && Nullable.Equals(_cachedPrimaryColor, primaryColor)
             && string.Equals(_cachedDebuffSignature, debuffSignature, StringComparison.Ordinal)
@@ -410,7 +413,7 @@ public sealed partial class TeammateCardSlot : Control
         }
 
         _hasVisualStateCache = true;
-        _cachedHasDebuff = hasDebuff;
+        _cachedHasDebuff = hasEnemyDebuff;
         _cachedIsPlayable = _isPlayable;
         _cachedPrimaryColor = primaryColor;
         _cachedDebuffSignature = debuffSignature;
@@ -418,7 +421,7 @@ public sealed partial class TeammateCardSlot : Control
 
         ClearDebuffBadges();
 
-        if (hasDebuff && primaryColor is Color debuffColor)
+        if (hasEnemyDebuff && primaryColor is Color debuffColor)
         {
             // Debuff card: hide vanilla cyan highlight so our debuff color border is unmistakable
             HideVanillaHighlight(instant: true);
@@ -486,11 +489,20 @@ public sealed partial class TeammateCardSlot : Control
             return;
         }
 
-        // Non-debuff card: restore normal tint, hide custom debuff frame, and use vanilla NCardHighlight
+        // Non-enemy-debuff card: restore normal tint, hide custom debuff frame, use vanilla NCardHighlight,
+        // and still display any enemy-applied card affliction icon badges vertically.
         _highlightFrame.Visible = false;
-        _debuffBadgeRow.Visible = false;
         _pulseTween?.Kill();
         _pulseTween = null;
+
+        if (hasAnyDebuff)
+        {
+            PopulateDebuffBadges(dimmed: !_isPlayable);
+        }
+        else
+        {
+            _debuffBadgeColumn.Visible = false;
+        }
 
         if (_cardNode != null && GodotObject.IsInstanceValid(_cardNode))
         {
@@ -596,17 +608,18 @@ public sealed partial class TeammateCardSlot : Control
         foreach (DebuffInfo debuff in _debuffAnalysis.Debuffs)
         {
             Control badge = CreateDebuffMiniBadge(debuff, dimmed);
-            _debuffBadgeRow.AddChild(badge);
+            _debuffBadgeColumn.AddChild(badge);
             addedIcon = true;
         }
-        _debuffBadgeRow.Visible = addedIcon;
+        _debuffBadgeColumn.Visible = addedIcon;
     }
 
     private static Control CreateDebuffMiniBadge(DebuffInfo debuff, bool dimmed)
     {
         var panel = new PanelContainer
         {
-            SizeFlagsVertical = SizeFlags.ShrinkCenter,
+            SizeFlagsHorizontal = SizeFlags.ShrinkEnd,
+            SizeFlagsVertical = SizeFlags.ShrinkBegin,
             MouseFilter = MouseFilterEnum.Ignore,
             Modulate = dimmed ? new Color(0.75f, 0.75f, 0.78f, 0.92f) : Colors.White
         };
@@ -624,12 +637,14 @@ public sealed partial class TeammateCardSlot : Control
         style.SetCornerRadiusAll(6);
         panel.AddThemeStyleboxOverride("panel", style);
 
-        if (debuff.Icon != null)
+        // Always render an icon badge — never fall back to Chinese/text labels on cards.
+        Texture2D? iconTexture = debuff.Icon ?? DebuffAnalyzer.ResolveMissingDebuffIcon();
+        if (iconTexture != null)
         {
             var iconRect = new TextureRect
             {
-                Texture = debuff.Icon,
-                CustomMinimumSize = new Vector2(17f, 17f),
+                Texture = iconTexture,
+                CustomMinimumSize = new Vector2(DebuffBadgeIconSize, DebuffBadgeIconSize),
                 ExpandMode = TextureRect.ExpandModeEnum.IgnoreSize,
                 StretchMode = TextureRect.StretchModeEnum.KeepAspectCentered,
                 MouseFilter = MouseFilterEnum.Ignore
@@ -638,14 +653,15 @@ public sealed partial class TeammateCardSlot : Control
         }
         else
         {
-            var label = new Label
+            var fallbackGlyph = new Panel
             {
-                Text = debuff.DisplayName,
+                CustomMinimumSize = new Vector2(DebuffBadgeIconSize, DebuffBadgeIconSize),
                 MouseFilter = MouseFilterEnum.Ignore
             };
-            label.AddThemeColorOverride("font_color", debuff.HighlightColor);
-            label.AddThemeFontSizeOverride("font_size", 10);
-            panel.AddChild(label);
+            var dotStyle = new StyleBoxFlat { BgColor = debuff.HighlightColor };
+            dotStyle.SetCornerRadiusAll(8);
+            fallbackGlyph.AddThemeStyleboxOverride("panel", dotStyle);
+            panel.AddChild(fallbackGlyph);
         }
 
         return panel;
@@ -653,7 +669,7 @@ public sealed partial class TeammateCardSlot : Control
 
     private void ClearDebuffBadges()
     {
-        foreach (Node child in _debuffBadgeRow.GetChildren())
+        foreach (Node child in _debuffBadgeColumn.GetChildren())
         {
             child.QueueFree();
         }

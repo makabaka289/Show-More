@@ -2,7 +2,7 @@
   <PropertyGroup>
     <TargetFramework>net9.0</TargetFramework>
     <AssemblyName>CardReminder</AssemblyName>
-    <Version>0.1.1</Version>
+    <Version>0.1.2</Version>
     <RootNamespace>CardReminder</RootNamespace>
     <LangVersion>13.0</LangVersion>
     <Nullable>enable</Nullable>

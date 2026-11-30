@@ -10,6 +10,7 @@ using MegaCrit.Sts2.Core.Entities.Powers;
 using MegaCrit.Sts2.Core.HoverTips;
 using MegaCrit.Sts2.Core.Localization.DynamicVars;
 using MegaCrit.Sts2.Core.Models;
+using MegaCrit.Sts2.Core.Models.Afflictions;
 using MegaCrit.Sts2.Core.Models.Powers;
 using MegaCrit.Sts2.Core.Platform;
 using MegaCrit.Sts2.Core.Runs;
@@ -18,6 +19,7 @@ namespace CardReminder.Scripts;
 
 public enum DebuffCategory
 {
+    CardAffliction = -1,
     Other = 0,
     Doom = 1,
     Poison = 2,
@@ -31,7 +33,8 @@ public sealed record DebuffInfo(
     Texture2D? Icon,
     Color HighlightColor,
     DebuffCategory Category,
-    PowerModel? CanonicalPower);
+    PowerModel? CanonicalPower,
+    bool IsCardAffliction = false);
 
 public sealed record CardDebuffAnalysis(
     IReadOnlyList<DebuffInfo> Debuffs,
@@ -39,7 +42,9 @@ public sealed record CardDebuffAnalysis(
 {
     public static readonly CardDebuffAnalysis None = new(Array.Empty<DebuffInfo>(), null);
 
-    public bool HasEnemyDebuff => Debuffs.Count > 0;
+    public bool HasAnyDebuff => Debuffs.Count > 0;
+
+    public bool HasEnemyDebuff => PrimaryHighlightColor.HasValue;
 }
 
 public sealed record TeammateDebuffSummary(
@@ -50,6 +55,8 @@ public sealed record TeammateDebuffSummary(
 
 internal static class DebuffAnalyzer
 {
+    private const string MissingPowerIconPath = "res://images/powers/missing_power.png";
+
     // 淡红色：易伤高亮外框
     public static readonly Color VulnerableColor = new(1.0f, 0.50f, 0.50f, 0.96f);
     // 淡绿色：虚弱高亮外框
@@ -60,9 +67,13 @@ internal static class DebuffAnalyzer
     public static readonly Color DoomColor = new(0.80f, 0.58f, 1.0f, 0.96f);
     // 淡橙色：其他敌方减益高亮外框
     public static readonly Color OtherDebuffColor = new(1.0f, 0.74f, 0.44f, 0.96f);
+    // 紫红色：敌方施加在卡牌上的异常（Affliction）角标边框
+    public static readonly Color CardAfflictionColor = new(0.92f, 0.50f, 0.88f, 0.96f);
 
     private static Dictionary<string, PowerModel>? _powersById;
     private static Dictionary<Type, PowerModel>? _powersByType;
+    private static Dictionary<string, AfflictionModel>? _afflictionsById;
+    private static Texture2D? _cachedMissingPowerIcon;
 
     public static CardDebuffAnalysis AnalyzeCard(CardModel? card)
     {
@@ -71,81 +82,106 @@ internal static class DebuffAnalyzer
             return CardDebuffAnalysis.None;
         }
 
-        if (!TargetsEnemy(card.TargetType))
-        {
-            return CardDebuffAnalysis.None;
-        }
-
-        EnsurePowerCache();
+        EnsureModelCaches();
 
         var found = new Dictionary<string, DebuffInfo>(StringComparer.OrdinalIgnoreCase);
 
-        // 1. Check HoverTips (captures Shockwave, Bash, Neutralize, Terror, Trip, Blind, modded cards, etc.)
+        // 0. Check enemy-applied card Affliction (e.g. Bound, Entangled, Galvanized, Hexed, Ringing, Smog, Tainted)
+        // on ANY card (even non-enemy-targeting skills/powers) so it always resolves its official icon.
         try
         {
-            foreach (IHoverTip tip in card.HoverTips)
+            if (card.Affliction is { } affliction)
             {
-                if (tip is not HoverTip hoverTip || !hoverTip.IsDebuff)
-                {
-                    continue;
-                }
+                AddAfflictionDebuff(found, affliction);
+            }
+        }
+        catch (Exception ex)
+        {
+            Entry.Logger.Warn($"[DebuffAnalyzer] Affliction inspection failed for {card.Id}: {ex.Message}");
+        }
 
-                PowerModel? power = ResolvePowerById(hoverTip.Id);
-                if (power != null)
+        if (TargetsEnemy(card.TargetType))
+        {
+            // 1. Check HoverTips (captures Shockwave, Bash, Neutralize, Terror, Trip, Blind, modded cards, etc.)
+            try
+            {
+                foreach (IHoverTip tip in card.HoverTips)
                 {
-                    AddDebuff(found, power, hoverTip.Icon, hoverTip.Title);
-                }
-                else if (!string.IsNullOrWhiteSpace(hoverTip.Title))
-                {
-                    string key = string.IsNullOrWhiteSpace(hoverTip.Id) ? hoverTip.Title : hoverTip.Id;
-                    if (!found.ContainsKey(key))
+                    if (tip is not HoverTip hoverTip || !hoverTip.IsDebuff)
                     {
-                        found[key] = new DebuffInfo(
-                            PowerId: key,
-                            DisplayName: hoverTip.Title,
-                            Icon: hoverTip.Icon,
-                            HighlightColor: OtherDebuffColor,
-                            Category: DebuffCategory.Other,
-                            CanonicalPower: null);
+                        continue;
+                    }
+
+                    // Skip affliction HoverTips already handled above (or map them to their affliction icon)
+                    if (ResolveAfflictionById(hoverTip.Id) is { } tipAffliction)
+                    {
+                        AddAfflictionDebuff(found, tipAffliction);
+                        continue;
+                    }
+
+                    PowerModel? power = ResolvePowerById(hoverTip.Id);
+                    if (power != null)
+                    {
+                        AddDebuff(found, power, hoverTip.Icon, hoverTip.Title);
+                    }
+                    else
+                    {
+                        string key = !string.IsNullOrWhiteSpace(hoverTip.Id)
+                            ? hoverTip.Id
+                            : (!string.IsNullOrWhiteSpace(hoverTip.Title) ? hoverTip.Title : "UNKNOWN_DEBUFF");
+                        if (!found.ContainsKey(key))
+                        {
+                            Texture2D? icon = hoverTip.Icon
+                                ?? TryResolveIconByIdHint(hoverTip.Id)
+                                ?? ResolveMissingDebuffIcon();
+                            found[key] = new DebuffInfo(
+                                PowerId: key,
+                                DisplayName: string.IsNullOrWhiteSpace(hoverTip.Title) ? key : hoverTip.Title,
+                                Icon: icon,
+                                HighlightColor: OtherDebuffColor,
+                                Category: DebuffCategory.Other,
+                                CanonicalPower: null,
+                                IsCardAffliction: false);
+                        }
                     }
                 }
             }
-        }
-        catch (Exception ex)
-        {
-            Entry.Logger.Warn($"[DebuffAnalyzer] HoverTips inspection failed for {card.Id}: {ex.Message}");
-        }
-
-        // 2. Check DynamicVars for PowerVar<T> (including negative StrengthPower like Disarm / Piercing Wail)
-        try
-        {
-            foreach (DynamicVar dynVar in card.DynamicVars.Values)
+            catch (Exception ex)
             {
-                Type varType = dynVar.GetType();
-                if (!TryGetPowerVarType(varType, out Type? powerType) || powerType == null)
-                {
-                    continue;
-                }
+                Entry.Logger.Warn($"[DebuffAnalyzer] HoverTips inspection failed for {card.Id}: {ex.Message}");
+            }
 
-                PowerModel? power = ResolvePowerByType(powerType);
-                if (power == null)
+            // 2. Check DynamicVars for PowerVar<T> (including negative StrengthPower like Disarm / Piercing Wail)
+            try
+            {
+                foreach (DynamicVar dynVar in card.DynamicVars.Values)
                 {
-                    continue;
-                }
+                    Type varType = dynVar.GetType();
+                    if (!TryGetPowerVarType(varType, out Type? powerType) || powerType == null)
+                    {
+                        continue;
+                    }
 
-                bool isDebuff = power.Type == PowerType.Debuff
-                    || (power is StrengthPower && dynVar.BaseValue < 0m)
-                    || (power.AllowNegative && dynVar.BaseValue < 0m);
+                    PowerModel? power = ResolvePowerByType(powerType);
+                    if (power == null)
+                    {
+                        continue;
+                    }
 
-                if (isDebuff)
-                {
-                    AddDebuff(found, power, null, null);
+                    bool isDebuff = power.Type == PowerType.Debuff
+                        || (power is StrengthPower && dynVar.BaseValue < 0m)
+                        || (power.AllowNegative && dynVar.BaseValue < 0m);
+
+                    if (isDebuff)
+                    {
+                        AddDebuff(found, power, null, null);
+                    }
                 }
             }
-        }
-        catch (Exception ex)
-        {
-            Entry.Logger.Warn($"[DebuffAnalyzer] DynamicVars inspection failed for {card.Id}: {ex.Message}");
+            catch (Exception ex)
+            {
+                Entry.Logger.Warn($"[DebuffAnalyzer] DynamicVars inspection failed for {card.Id}: {ex.Message}");
+            }
         }
 
         if (found.Count == 0)
@@ -155,10 +191,20 @@ internal static class DebuffAnalyzer
 
         List<DebuffInfo> ordered = found.Values
             .OrderByDescending(static d => (int)d.Category)
-            .ThenBy(static d => d.DisplayName, StringComparer.Ordinal)
+            .ThenBy(static d => d.PowerId, StringComparer.Ordinal)
             .ToList();
 
-        return new CardDebuffAnalysis(ordered, ordered[0].HighlightColor);
+        Color? primaryEnemyDebuffColor = null;
+        foreach (DebuffInfo info in ordered)
+        {
+            if (!info.IsCardAffliction)
+            {
+                primaryEnemyDebuffColor = info.HighlightColor;
+                break;
+            }
+        }
+
+        return new CardDebuffAnalysis(ordered, primaryEnemyDebuffColor);
     }
 
     public static List<TeammateDebuffSummary> CollectTeammateDebuffs(
@@ -220,6 +266,11 @@ internal static class DebuffAnalyzer
                 bool cardAdded = false;
                 foreach (DebuffInfo debuff in analysis.Debuffs)
                 {
+                    if (debuff.IsCardAffliction)
+                    {
+                        continue;
+                    }
+
                     // Playing a non-attack card that does not target any enemy (e.g. Defend / draw)
                     // does not benefit from waiting for Vulnerable (which only amplifies damage to enemies).
                     if (isNonEnemyNonAttackCard && debuff.Category == DebuffCategory.Vulnerable)
@@ -349,6 +400,102 @@ internal static class DebuffAnalyzer
         return enemies.All(e => e.Powers.Any(p => p.Id == debuff.CanonicalPower.Id && p.Amount > 0));
     }
 
+    public static Texture2D? ResolveMissingDebuffIcon()
+    {
+        if (_cachedMissingPowerIcon != null && GodotObject.IsInstanceValid(_cachedMissingPowerIcon))
+        {
+            return _cachedMissingPowerIcon;
+        }
+
+        if (ResourceLoader.Exists(MissingPowerIconPath))
+        {
+            _cachedMissingPowerIcon = ResourceLoader.Load<Texture2D>(MissingPowerIconPath, null, ResourceLoader.CacheMode.Reuse);
+        }
+
+        return _cachedMissingPowerIcon;
+    }
+
+    private static void AddAfflictionDebuff(
+        Dictionary<string, DebuffInfo> found,
+        AfflictionModel affliction)
+    {
+        string key = affliction.Id.ToString();
+        if (found.ContainsKey(key))
+        {
+            return;
+        }
+
+        PowerModel? mappedPower = ResolveAfflictionPower(affliction);
+        Texture2D? icon = mappedPower != null
+            ? ResolvePowerIcon(mappedPower, null)
+            : TryResolveIconByIdHint(affliction.Id.Entry) ?? ResolveMissingDebuffIcon();
+
+        string title;
+        try
+        {
+            title = affliction.Title.GetFormattedText();
+            if (string.IsNullOrWhiteSpace(title))
+            {
+                title = affliction.Id.Entry;
+            }
+        }
+        catch
+        {
+            title = affliction.Id.Entry;
+        }
+
+        found[key] = new DebuffInfo(
+            PowerId: key,
+            DisplayName: title,
+            Icon: icon,
+            HighlightColor: CardAfflictionColor,
+            Category: DebuffCategory.CardAffliction,
+            CanonicalPower: mappedPower,
+            IsCardAffliction: true);
+    }
+
+    private static PowerModel? ResolveAfflictionPower(AfflictionModel affliction)
+    {
+        try
+        {
+            PowerModel? direct = affliction switch
+            {
+                Bound => ModelDb.Power<ChainsOfBindingPower>(),
+                Entangled => ModelDb.Power<TangledPower>(),
+                Galvanized => ModelDb.Power<GalvanicPower>(),
+                Hexed => ModelDb.Power<HexPower>(),
+                Ringing => ModelDb.Power<RingingPower>(),
+                Smog => ModelDb.Power<SmoggyPower>(),
+                Tainted => ModelDb.Power<TaintedPower>(),
+                _ => null
+            };
+            if (direct != null)
+            {
+                return direct;
+            }
+        }
+        catch
+        {
+            // Fall through to ID-based lookup below.
+        }
+
+        string entry = affliction.Id.Entry;
+        if (!string.IsNullOrWhiteSpace(entry))
+        {
+            if (ResolvePowerById($"POWER.{entry}_POWER") is { } bySuffixed)
+            {
+                return bySuffixed;
+            }
+
+            if (ResolvePowerById($"POWER.{entry}") is { } byDirect)
+            {
+                return byDirect;
+            }
+        }
+
+        return null;
+    }
+
     private static void AddDebuff(
         Dictionary<string, DebuffInfo> found,
         PowerModel power,
@@ -361,15 +508,7 @@ internal static class DebuffAnalyzer
             return;
         }
 
-        Texture2D? icon = null;
-        try
-        {
-            icon = power.Icon ?? fallbackIcon;
-        }
-        catch
-        {
-            icon = fallbackIcon;
-        }
+        Texture2D? icon = ResolvePowerIcon(power, fallbackIcon);
 
         string title;
         try
@@ -386,7 +525,93 @@ internal static class DebuffAnalyzer
         }
 
         (DebuffCategory category, Color color) = ClassifyPower(power);
-        found[key] = new DebuffInfo(key, title, icon, color, category, power);
+        found[key] = new DebuffInfo(key, title, icon, color, category, power, IsCardAffliction: false);
+    }
+
+    private static Texture2D? ResolvePowerIcon(PowerModel power, Texture2D? fallbackIcon)
+    {
+        try
+        {
+            if (!string.IsNullOrWhiteSpace(power.PackedIconPath) && ResourceLoader.Exists(power.PackedIconPath))
+            {
+                Texture2D? packed = power.Icon;
+                if (packed != null)
+                {
+                    return packed;
+                }
+            }
+        }
+        catch
+        {
+            // Fall through to fallback / BigIcon.
+        }
+
+        if (fallbackIcon != null)
+        {
+            return fallbackIcon;
+        }
+
+        try
+        {
+            Texture2D? big = power.BigIcon;
+            if (big != null)
+            {
+                return big;
+            }
+        }
+        catch
+        {
+            // Fall through to missing icon.
+        }
+
+        return ResolveMissingDebuffIcon();
+    }
+
+    private static Texture2D? TryResolveIconByIdHint(string? idHint)
+    {
+        if (string.IsNullOrWhiteSpace(idHint))
+        {
+            return null;
+        }
+
+        string entry = idHint.Contains('.') ? idHint[(idHint.LastIndexOf('.') + 1)..] : idHint;
+        if (string.IsNullOrWhiteSpace(entry))
+        {
+            return null;
+        }
+
+        if (ResolvePowerById($"POWER.{entry}") is { } directPower)
+        {
+            return ResolvePowerIcon(directPower, null);
+        }
+
+        if (ResolvePowerById($"POWER.{entry}_POWER") is { } suffixedPower)
+        {
+            return ResolvePowerIcon(suffixedPower, null);
+        }
+
+        string slug = entry.ToLowerInvariant();
+        string[] candidatePaths =
+        [
+            $"res://images/atlases/power_atlas.sprites/{slug}.tres",
+            $"res://images/atlases/power_atlas.sprites/{slug}_power.tres",
+            $"res://images/powers/{slug}.png",
+            $"res://images/powers/{slug}_power.png"
+        ];
+
+        foreach (string path in candidatePaths)
+        {
+            if (ResourceLoader.Exists(path))
+            {
+                Texture2D? loaded = ResourceLoader.Load<Texture2D>(path, null, ResourceLoader.CacheMode.Reuse);
+                if (loaded != null)
+                {
+                    return loaded;
+                }
+            }
+        }
+
+        return null;
     }
 
     private static (DebuffCategory Category, Color Color) ClassifyPower(PowerModel power)
@@ -416,9 +641,9 @@ internal static class DebuffAnalyzer
         return false;
     }
 
-    private static void EnsurePowerCache()
+    private static void EnsureModelCaches()
     {
-        if (_powersById != null && _powersByType != null)
+        if (_powersById != null && _powersByType != null && _afflictionsById != null)
         {
             return;
         }
@@ -432,8 +657,22 @@ internal static class DebuffAnalyzer
             byType[power.GetType()] = power;
         }
 
+        var afflictionsById = new Dictionary<string, AfflictionModel>(StringComparer.OrdinalIgnoreCase);
+        try
+        {
+            foreach (AfflictionModel affliction in ModelDb.DebugAfflictions)
+            {
+                afflictionsById[affliction.Id.ToString()] = affliction;
+            }
+        }
+        catch (Exception ex)
+        {
+            Entry.Logger.Warn($"[DebuffAnalyzer] Failed to index afflictions: {ex.Message}");
+        }
+
         _powersById = byId;
         _powersByType = byType;
+        _afflictionsById = afflictionsById;
     }
 
     private static PowerModel? ResolvePowerById(string? id)
@@ -444,6 +683,16 @@ internal static class DebuffAnalyzer
         }
 
         return _powersById.TryGetValue(id, out PowerModel? power) ? power : null;
+    }
+
+    private static AfflictionModel? ResolveAfflictionById(string? id)
+    {
+        if (string.IsNullOrWhiteSpace(id) || _afflictionsById == null)
+        {
+            return null;
+        }
+
+        return _afflictionsById.TryGetValue(id, out AfflictionModel? affliction) ? affliction : null;
     }
 
     private static PowerModel? ResolvePowerByType(Type type)

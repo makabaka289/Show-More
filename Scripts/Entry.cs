@@ -58,6 +58,8 @@ public static class Entry
             }
         });
 
+        CardReminderTestHarness.RegisterIfEnabled();
+
         Logger.Info("CardReminder initialized with RitsuLib.");
     }
 }

@@ -6,6 +6,8 @@ dist/
 
 # Workshop staging & logs
 workshop/content/
+test-artifacts/
+release-notes.md
 mod-uploader.log
 *.log
 

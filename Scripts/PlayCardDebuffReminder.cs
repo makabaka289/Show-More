@@ -317,7 +317,6 @@ public sealed partial class PlayCardDebuffReminder : Control
             {
                 Text = teammate.PlayerName,
                 VerticalAlignment = VerticalAlignment.Center,
-                TextOverrunBehavior = TextServer.OverrunBehavior.TrimEllipsis,
                 SizeFlagsVertical = SizeFlags.ShrinkCenter,
                 MouseFilter = MouseFilterEnum.Ignore
             };
@@ -328,6 +327,7 @@ public sealed partial class PlayCardDebuffReminder : Control
                 : teammate.PlayerName.Length * 14f;
             if (measuredNameWidth > MaxPlayerNameWidth)
             {
+                playerLabel.TextOverrunBehavior = TextServer.OverrunBehavior.TrimEllipsis;
                 playerLabel.ClipText = true;
                 playerLabel.CustomMinimumSize = new Vector2(MaxPlayerNameWidth, 0f);
             }
