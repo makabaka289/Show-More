@@ -13,6 +13,7 @@ mod-uploader.log
 
 # Local machine paths & secrets (never commit)
 build.local.ps1
+ShowMore.Local.props
 CardReminder.Local.props
 *.local.ps1
 *.Local.props

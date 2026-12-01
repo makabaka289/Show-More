@@ -127,7 +127,7 @@ public static class CardReminderSettings
 
         RitsuLibFramework.RegisterModSettings(Entry.ModId, page => page
             .WithTitle(ModSettingsText.Literal("队友手牌与Debuff提醒"))
-            .WithModDisplayName(ModSettingsText.Literal("CardReminder"))
+            .WithModDisplayName(ModSettingsText.Literal("ShowMore"))
             .WithVisibleOnHostSurfaces(ModSettingsHostSurface.MainMenu | ModSettingsHostSurface.RunPause)
             .AddSection("display", section => section
                 .WithTitle(ModSettingsText.Literal("玩家列表显示"))

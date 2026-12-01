@@ -27,7 +27,7 @@ if (-not $NexusFileId) {
 
 # 4. 可选显示配置（支持 {version} 占位符；N网 API 要求仅含英文/数字/空格及 _'().-，最长 50 字符）
 if (-not $NexusFileName) {
-    $NexusFileName = "CardReminder"
+    $NexusFileName = "ShowMore"
 }
 
 # 5. 压缩包内部目录结构：

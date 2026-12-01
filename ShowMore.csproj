@@ -14,6 +14,7 @@
     <PathMap>$(MSBuildProjectDirectory)=.</PathMap>
   </PropertyGroup>
 
+  <Import Project="ShowMore.Local.props" Condition="Exists('ShowMore.Local.props')" />
   <Import Project="CardReminder.Local.props" Condition="Exists('CardReminder.Local.props')" />
 
   <PropertyGroup>

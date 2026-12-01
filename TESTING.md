@@ -1,6 +1,6 @@
-# CardReminder 实机测试规范（标准 SOP）
+# ShowMore 实机测试规范（标准 SOP）
 
-本文档定义了 `CardReminder` 的标准本地多开实机测试流程与自动化回归验收标准。  
+本文档定义了 **ShowMore**（内部 Mod ID：`CardReminder`）的标准本地多开实机测试流程与自动化回归验收标准。  
 后续每次修 Bug 或新增功能，均复用同一套脚本与用例矩阵，不再重复搭建临时测试方式。
 
 ---

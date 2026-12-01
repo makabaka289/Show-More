@@ -1,6 +1,6 @@
 ﻿<#
 .SYNOPSIS
-    一键构建、打包并同步发布 CardReminder 到多个平台（Steam 创意工坊 / Nexus Mods / GitHub Release）。
+    一键构建、打包并同步发布 ShowMore（Mod ID: CardReminder）到多个平台（Steam 创意工坊 / Nexus Mods / GitHub Release）。
 
 .EXAMPLE
     # 仅测试构建、打包与配置检查（不实际上传）
@@ -60,7 +60,7 @@ foreach ($cfgName in @("build.local.ps1", "publish.local.ps1")) {
 }
 
 # 填充默认值（允许在 publish.local.ps1 中覆盖）
-if (-not $NexusFileName) { $NexusFileName = "CardReminder" }
+if (-not $NexusFileName) { $NexusFileName = "ShowMore" }
 if (-not $NexusZipLayout) { $NexusZipLayout = "Folder" }
 if (-not $NexusApiBase) { $NexusApiBase = "https://api.nexusmods.com/v3" }
 if ($null -eq $NexusUpdateModVersion) { $NexusUpdateModVersion = $true }
@@ -269,7 +269,7 @@ function Publish-ToNexus {
     $handler = New-Object System.Net.Http.HttpClientHandler
     $client = New-Object System.Net.Http.HttpClient($handler)
     $client.Timeout = [TimeSpan]::FromMinutes(10)
-    $client.DefaultRequestHeaders.UserAgent.ParseAdd("CardReminder-PublishScript/1.0")
+    $client.DefaultRequestHeaders.UserAgent.ParseAdd("ShowMore-PublishScript/1.0")
 
     try {
         # 1. 创建上传会话
