@@ -13,8 +13,10 @@ public sealed class CardReminderConfig
     public bool ShowOwnHandCards { get; set; } = false;
     public int CardScalePercent { get; set; } = 26;
     public bool HoverZoomEnabled { get; set; } = true;
+    public double HoverZoomDelaySeconds { get; set; } = CardReminderSettings.DefaultHoverZoomDelaySeconds;
     public bool EnablePlayCardReminder { get; set; } = true;
-    public bool InterceptFirstPlayOnReminder { get; set; } = true;
+    // The legacy field was saved as true by default. Use a fresh opt-in so upgrades start in passive mode.
+    public bool PauseFirstPlayOnReminder { get; set; }
     public bool ReminderOnlyPlayableDebuffs { get; set; } = true;
     public string ReminderTriggerScope { get; set; } = "all";
 }
@@ -22,6 +24,8 @@ public sealed class CardReminderConfig
 public static class CardReminderSettings
 {
     private const string DataKey = "settings";
+    internal const double DefaultHoverZoomDelaySeconds = 0.5;
+    private const double MaxHoverZoomDelaySeconds = 2.0;
 
     public static event Action? SettingsChanged;
 
@@ -70,6 +74,15 @@ public static class CardReminderSettings
             NotifyChanged();
         });
 
+    private static readonly ModSettingsValueBinding<CardReminderConfig, double> HoverZoomDelayBinding = new(
+        Entry.ModId, DataKey, SaveScope.Global,
+        static s => NormalizeHoverDelay(s.HoverZoomDelaySeconds),
+        static (s, v) =>
+        {
+            s.HoverZoomDelaySeconds = NormalizeHoverDelay(v);
+            NotifyChanged();
+        });
+
     private static readonly ModSettingsValueBinding<CardReminderConfig, bool> EnablePlayCardReminderBinding = new(
         Entry.ModId, DataKey, SaveScope.Global,
         static s => s.EnablePlayCardReminder,
@@ -81,10 +94,10 @@ public static class CardReminderSettings
 
     private static readonly ModSettingsValueBinding<CardReminderConfig, bool> InterceptFirstPlayBinding = new(
         Entry.ModId, DataKey, SaveScope.Global,
-        static s => s.InterceptFirstPlayOnReminder,
+        static s => s.PauseFirstPlayOnReminder,
         static (s, v) =>
         {
-            s.InterceptFirstPlayOnReminder = v;
+            s.PauseFirstPlayOnReminder = v;
             NotifyChanged();
         });
 
@@ -111,8 +124,9 @@ public static class CardReminderSettings
     public static bool ShowOwnHandCards => SafeRead(ShowOwnHandCardsBinding, false);
     public static float CardScale => Math.Clamp(SafeRead(CardScalePercentBinding, 26), 18, 42) / 100f;
     public static bool HoverZoomEnabled => SafeRead(HoverZoomEnabledBinding, true);
+    public static double HoverZoomDelaySeconds => SafeRead(HoverZoomDelayBinding, DefaultHoverZoomDelaySeconds);
     public static bool EnablePlayCardReminder => SafeRead(EnablePlayCardReminderBinding, true);
-    public static bool InterceptFirstPlayOnReminder => SafeRead(InterceptFirstPlayBinding, true);
+    public static bool InterceptFirstPlayOnReminder => SafeRead(InterceptFirstPlayBinding, false);
     public static bool ReminderOnlyPlayableDebuffs => SafeRead(ReminderOnlyPlayableBinding, true);
     public static bool ReminderAttackCardsOnly => string.Equals(SafeRead(ReminderTriggerScopeBinding, "all"), "attack", StringComparison.OrdinalIgnoreCase);
 
@@ -126,30 +140,36 @@ public static class CardReminderSettings
             autoCreateIfMissing: true);
 
         RitsuLibFramework.RegisterModSettings(Entry.ModId, page => page
-            .WithTitle(ModSettingsText.Literal("队友手牌与Debuff提醒"))
-            .WithModDisplayName(ModSettingsText.Literal("ShowMore"))
+            .WithTitle(ShowMoreText.Setting("title"))
+            .WithModDisplayName(ShowMoreText.Setting("brand"))
             .WithVisibleOnHostSurfaces(ModSettingsHostSurface.MainMenu | ModSettingsHostSurface.RunPause)
             .AddSection("display", section => section
-                .WithTitle(ModSettingsText.Literal("玩家列表显示"))
-                .AddToggle("show_gold_potions", ModSettingsText.Literal("队友ID右侧显示金币与药水"), ShowGoldAndPotionsBinding)
-                .AddToggle("show_teammate_cards", ModSettingsText.Literal("队友右侧显示手牌"), ShowTeammateHandCardsBinding)
-                .AddToggle("show_own_cards", ModSettingsText.Literal("自己右侧也显示手牌"), ShowOwnHandCardsBinding)
-                .AddIntSlider("card_scale", ModSettingsText.Literal("手牌基础缩放比例"), CardScalePercentBinding,
+                .WithTitle(ShowMoreText.Setting("display"))
+                .AddToggle("show_gold_potions", ShowMoreText.Setting("show_gold_potions"), ShowGoldAndPotionsBinding)
+                .AddToggle("show_teammate_cards", ShowMoreText.Setting("show_teammate_cards"), ShowTeammateHandCardsBinding)
+                .AddToggle("show_own_cards", ShowMoreText.Setting("show_own_cards"), ShowOwnHandCardsBinding)
+                .AddIntSlider("card_scale", ShowMoreText.Setting("card_scale"), CardScalePercentBinding,
                     minValue: 18, maxValue: 42, step: 2,
                     valueFormatter: static v => $"{v}%")
-                .AddToggle("hover_zoom", ModSettingsText.Literal("悬浮时原位放大 3 倍"), HoverZoomEnabledBinding))
+                .AddToggle("hover_zoom", ShowMoreText.Setting("hover_zoom"), HoverZoomEnabledBinding)
+                .AddSlider("hover_zoom_delay", ShowMoreText.Setting("hover_zoom_delay"), HoverZoomDelayBinding,
+                    0, MaxHoverZoomDelaySeconds, 0.1, ShowMoreText.Seconds))
             .AddSection("reminder", section => section
-                .WithTitle(ModSettingsText.Literal("出牌 Debuff 提醒"))
-                .AddToggle("enable_reminder", ModSettingsText.Literal("出牌时提醒队友持有 Debuff 卡牌"), EnablePlayCardReminderBinding)
-                .AddToggle("intercept_first_play", ModSettingsText.Literal("提醒时暂停首次出牌（防误出）"), InterceptFirstPlayBinding)
-                .AddToggle("only_playable_debuffs", ModSettingsText.Literal("仅提醒队友当前能量可打出的 Debuff 牌"), ReminderOnlyPlayableBinding)
-                .AddChoice("trigger_scope", ModSettingsText.Literal("触发提醒的卡牌类型"), ReminderTriggerScopeBinding,
+                .WithTitle(ShowMoreText.Setting("reminders"))
+                .AddToggle("enable_reminder", ShowMoreText.Setting("enable_reminder"), EnablePlayCardReminderBinding)
+                .AddToggle("intercept_first_play", ShowMoreText.Setting("intercept_first_play"), InterceptFirstPlayBinding,
+                    ShowMoreText.Setting("intercept_description"))
+                .AddToggle("only_playable_debuffs", ShowMoreText.Setting("only_playable_debuffs"), ReminderOnlyPlayableBinding)
+                .AddChoice("trigger_scope", ShowMoreText.Setting("trigger_scope"), ReminderTriggerScopeBinding,
                     [
-                        new("all", ModSettingsText.Literal("任意卡牌")),
-                        new("attack", ModSettingsText.Literal("仅攻击牌"))
+                        new("all", ShowMoreText.Setting("all_cards")),
+                        new("attack", ShowMoreText.Setting("attack_cards"))
                     ],
                     presentation: ModSettingsChoicePresentation.Dropdown)));
     }
+
+    private static double NormalizeHoverDelay(double value)
+        => double.IsFinite(value) ? Math.Clamp(value, 0, MaxHoverZoomDelaySeconds) : DefaultHoverZoomDelaySeconds;
 
     private static T SafeRead<T>(ModSettingsValueBinding<CardReminderConfig, T> binding, T fallback)
     {

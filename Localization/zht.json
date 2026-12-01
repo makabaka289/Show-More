@@ -1,0 +1,23 @@
+{
+  "title": "隊友手牌與減益提醒",
+  "brand": "ShowMore",
+  "display": "玩家列表",
+  "show_gold_potions": "顯示隊友的金幣和藥水",
+  "show_teammate_cards": "顯示隊友手牌",
+  "show_own_cards": "在自己的名字旁顯示手牌",
+  "card_scale": "手牌基礎縮放比例",
+  "hover_zoom": "滑鼠停留時將手牌放大至 3 倍",
+  "hover_zoom_delay": "手牌放大延遲",
+  "seconds": "{0:0.0} 秒",
+  "reminders": "出牌減益提醒",
+  "enable_reminder": "出牌時顯示隊友減益提醒",
+  "intercept_first_play": "每回合暫停首次觸發提醒的出牌",
+  "intercept_description": "跳出確認提醒。關閉後，再次打出該牌即可繼續。",
+  "only_playable_debuffs": "僅提醒隊友目前可打出的減益牌",
+  "trigger_scope": "觸發提醒的卡牌類型",
+  "all_cards": "任意卡牌",
+  "attack_cards": "僅攻擊牌",
+  "hint_title": "隊友有減益卡牌",
+  "has_debuff": "有",
+  "paused_hint": "已暫停本次出牌。點擊關閉後，再次打出該牌即可繼續。"
+}

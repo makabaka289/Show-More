@@ -14,17 +14,22 @@ using MegaCrit.Sts2.Core.Entities.Cards;
 using MegaCrit.Sts2.Core.Entities.Creatures;
 using MegaCrit.Sts2.Core.Entities.Players;
 using MegaCrit.Sts2.Core.Helpers;
+using MegaCrit.Sts2.Core.Localization;
 using MegaCrit.Sts2.Core.Models;
+using MegaCrit.Sts2.Core.Models.Powers;
 using MegaCrit.Sts2.Core.Multiplayer.Game.Lobby;
 using MegaCrit.Sts2.Core.Nodes;
-using MegaCrit.Sts2.Core.Nodes.CommonUi;
+using MegaCrit.Sts2.Core.Nodes.Combat;
 using MegaCrit.Sts2.Core.Nodes.Debug;
 using MegaCrit.Sts2.Core.Nodes.GodotExtensions;
 using MegaCrit.Sts2.Core.Nodes.Multiplayer;
 using MegaCrit.Sts2.Core.Nodes.Screens.CharacterSelect;
 using MegaCrit.Sts2.Core.Nodes.Screens.Map;
 using MegaCrit.Sts2.Core.Runs;
+using STS2RitsuLib.Data;
 using STS2RitsuLib.Scaffolding.Godot.NodeAttachments;
+using STS2RitsuLib.Settings;
+using STS2RitsuLib.Utils.Persistence;
 
 namespace CardReminder.Scripts;
 
@@ -45,10 +50,6 @@ public sealed partial class CardReminderTestHarness : Node
         typeof(NDevConsole).GetField("_devConsole", BindingFlags.Instance | BindingFlags.NonPublic);
     private static readonly FieldInfo? CharSelectLobbyField =
         typeof(NCharacterSelectScreen).GetField("_lobby", BindingFlags.Instance | BindingFlags.NonPublic);
-    private static readonly FieldInfo? CharSelectEmbarkField =
-        typeof(NCharacterSelectScreen).GetField("_embarkButton", BindingFlags.Instance | BindingFlags.NonPublic);
-    private static readonly MethodInfo? CharSelectOnEmbarkMethod =
-        typeof(NCharacterSelectScreen).GetMethod("OnEmbarkPressed", BindingFlags.Instance | BindingFlags.NonPublic);
 
     private readonly List<TestCaseResult> _results = [];
     private readonly List<GoldSample> _goldSamples = [];
@@ -184,19 +185,15 @@ public sealed partial class CardReminderTestHarness : Node
             return;
         }
 
-        if (CharSelectEmbarkField?.GetValue(screen) is not NConfirmButton embarkBtn || !embarkBtn.IsEnabled)
-        {
-            return;
-        }
-
         _embarkTriggered = true;
-        Entry.Logger.Info($"[TestHarness] Lobby ready ({lobby.Players.Count}/{_expectedPlayers}), triggering Embark.");
-        CharSelectOnEmbarkMethod?.Invoke(screen, [embarkBtn]);
+        Entry.Logger.Info($"[TestHarness] Lobby ready ({lobby.Players.Count}/{_expectedPlayers}), setting local readiness.");
+        // Go through the lobby for automated runs so fresh client IDs do not wait on the tutorial dialog.
+        lobby.SetReady(true);
     }
 
     private bool IsRunHudReady()
     {
-        if (RunManager.Instance == null || !RunManager.Instance.IsInProgress)
+        if (RunManager.Instance is not { IsInProgress: true } run || run.DebugOnlyGetState()?.CurrentRoom == null)
         {
             return false;
         }
@@ -214,7 +211,7 @@ public sealed partial class CardReminderTestHarness : Node
     {
         try
         {
-            Entry.Logger.Info("[TestHarness] Starting automated 2P regression suite (TC-01 ~ TC-08)...");
+            Entry.Logger.Info("[TestHarness] Starting automated 2P regression suite (TC-01 ~ TC-11)...");
             _currentPhase = "initial_room";
             await DelaySeconds(1.2);
             await CaptureScreenshotAsync("01_initial_room.png");
@@ -251,7 +248,10 @@ public sealed partial class CardReminderTestHarness : Node
             {
                 RecordResult("TC-04", "敌方卡牌异常纯图标无汉字", false, "Failed to enter MONSTER combat room within timeout.");
                 RecordResult("TC-05", "卡牌 Debuff 竖直排列", false, "Skipped: combat did not start.");
-                RecordResult("TC-07", "出牌 Debuff 提醒弹窗与防误出", false, "Skipped: combat did not start.");
+                RecordResult("TC-07", "非阻塞提醒与回合去重", false, "Skipped: combat did not start.");
+                RecordResult("TC-09", "手牌悬停延迟与取消", false, "Skipped: combat did not start.");
+                RecordResult("TC-10", "游戏语言与英文回退", false, "Skipped: combat did not start.");
+                RecordResult("TC-11", "可选确认及过期机会清理", false, "Skipped: combat did not start.");
                 RecordResult("TC-08", "模态界面遮挡守卫", false, "Skipped: combat did not start.");
             }
             else
@@ -306,6 +306,10 @@ public sealed partial class CardReminderTestHarness : Node
                 // TC-07: Local player plays an Attack card while teammate holds playable SHOCKWAVE
                 _currentPhase = "play_card_reminder";
                 await RunTc07PlayCardReminderCheckAsync();
+
+                await RunTc09HoverDelayCheckAsync();
+                RunTc10LocalizationCheck();
+                await RunTc11OptInAndInvalidationCheckAsync();
 
                 // TC-08: Open & close Map in combat -> verify tray hidden & restored
                 _currentPhase = "hud_occlusion";
@@ -605,11 +609,12 @@ public sealed partial class CardReminderTestHarness : Node
         }
 
         ExecuteLocalConsole("energy 5");
+        ExecuteLocalConsole("card STRIKE_IRONCLAD");
         await DelaySeconds(0.4);
 
         CardModel? attackCard = localPlayer.PlayerCombatState.Hand.Cards
-            .FirstOrDefault(c => c.Type == CardType.Attack && c.CanPlay());
-        Creature? targetEnemy = combatState.HittableEnemies.FirstOrDefault(static e => e.IsAlive);
+            .FirstOrDefault(c => c.Id.Entry == "STRIKE_IRONCLAD" && c.CanPlay());
+        Creature? targetEnemy = combatState.HittableEnemies.Where(e => e.IsAlive).OrderByDescending(e => e.CurrentHp).FirstOrDefault();
 
         if (attackCard == null || targetEnemy == null)
         {
@@ -619,26 +624,168 @@ public sealed partial class CardReminderTestHarness : Node
 
         ReminderTurnState.Reset();
         bool firstPlayAllowed = attackCard.TryManualPlay(targetEnemy);
-        await DelaySeconds(0.35);
-        bool overlayShowing = PlayCardDebuffReminder.IsShowing;
-        PlayCardDebuffReminder? activeOverlay = NRun.Instance?.GlobalUi?.GetNodeOrNull<PlayCardDebuffReminder>("CardReminderDebuffOverlay")
-            ?? FindNodeOfType<PlayCardDebuffReminder>(NGame.Instance!);
-        bool playerNameVisible = activeOverlay != null
-            && FindAllNodesOfType<Label>(activeOverlay).Any(l => string.Equals(l.Text, "1001", StringComparison.Ordinal) && l.Size.X > 10f);
-        await CaptureScreenshotAsync("04_play_card_reminder_popup.png");
+        await DelaySeconds(0.3);
+        PlayCardDebuffReminder? hint = FindNodeOfType<PlayCardDebuffReminder>(NGame.Instance!);
+        string? teammateName = GetTeammatePlayer() is { } remote ? DebuffAnalyzer.GetPlayerDisplayName(remote) : null;
+        bool passiveHint = PlayCardDebuffReminder.IsShowing
+            && hint?.MouseFilter == Control.MouseFilterEnum.Ignore
+            && !hint.IsProcessingInput()
+            && GetTeammateCardTray() is { Visible: true, IsObscured: false };
+        bool nameVisible = hint != null
+            && FindAllNodesOfType<Label>(hint).Any(l => l.Text == teammateName && l.Size.X > 10f);
+        await CaptureScreenshotAsync("04_play_card_reminder.png");
 
         PlayCardDebuffReminder.DismissActive();
-        await DelaySeconds(0.25);
+        await DelaySeconds(0.2);
+        CardModel? nextAttack = localPlayer.PlayerCombatState.Hand.Cards.FirstOrDefault(
+            c => c != attackCard && c.Id.Entry == "STRIKE_IRONCLAD" && c.CanPlay());
+        bool secondPlayAllowed = nextAttack?.TryManualPlay(targetEnemy) == true;
+        await DelaySeconds(0.2);
+        bool duplicateSuppressed = !PlayCardDebuffReminder.IsShowing;
+        RecordResult("TC-07", "非阻塞提醒与回合去重",
+            firstPlayAllowed && passiveHint && nameVisible && secondPlayAllowed && duplicateSuppressed,
+            $"firstPlayAllowed={firstPlayAllowed}, passive={passiveHint}, nameVisible={nameVisible}, secondPlayAllowed={secondPlayAllowed}, duplicateSuppressed={duplicateSuppressed}");
+    }
 
-        bool secondPlayAllowed = attackCard.TryManualPlay(targetEnemy);
-        await DelaySeconds(0.35);
+    private async Task RunTc09HoverDelayCheckAsync()
+    {
+        TeammateCardSlot? slot = GetTeammateCardTray() is { } tray ? FindNodeOfType<TeammateCardSlot>(tray) : null;
+        Control? visual = slot?.GetNodeOrNull<Control>("VisualRoot");
+        if (slot == null || visual == null)
+        {
+            RecordResult("TC-09", "手牌悬停延迟与取消", false, "No teammate card slot.");
+            return;
+        }
 
-        bool passed = !firstPlayAllowed && overlayShowing && playerNameVisible && secondPlayAllowed;
-        RecordResult(
-            "TC-07",
-            "出牌 Debuff 提醒弹窗与防误出",
-            passed,
-            $"card={attackCard.Id.Entry}, firstPlayAllowed={firstPlayAllowed}, overlayShowing={overlayShowing}, playerNameVisible={playerNameVisible}, secondPlayAllowed={secondPlayAllowed}");
+        slot.ForceClearHover();
+        slot.EmitSignal(Control.SignalName.MouseEntered);
+        await DelaySeconds(0.2);
+        bool stayedSmall = IsApproxVec(visual.Scale, Vector2.One, 0.01f);
+        slot.EmitSignal(Control.SignalName.MouseExited);
+        await DelaySeconds(0.5);
+        bool canceled = IsApproxVec(visual.Scale, Vector2.One, 0.01f);
+        slot.EmitSignal(Control.SignalName.MouseEntered);
+        await DelaySeconds(0.72);
+        bool enlarged = IsApproxVec(visual.Scale, Vector2.One * 3f, 0.01f);
+        slot.EmitSignal(Control.SignalName.MouseExited);
+        await DelaySeconds(0.22);
+        bool shrunk = IsApproxVec(visual.Scale, Vector2.One, 0.01f);
+        slot.EmitSignal(Control.SignalName.MouseEntered);
+        await DelaySeconds(0.1);
+        NRun.Instance?.GlobalUi?.TargetManager.EmitSignal(NTargetManager.SignalName.TargetingBegan);
+        await DelaySeconds(0.65);
+        bool targetingCanceled = IsApproxVec(visual.Scale, Vector2.One, 0.01f);
+
+        SliderModSettingsEntryDefinition slider = GetHoverDelaySlider();
+        IModSettingsValueBinding<double> binding = slider.Binding;
+        double previousDelay = binding.Read();
+        string settingsPath = ProjectSettings.GlobalizePath(
+            ProfileManager.Instance.GetFilePath("settings.json", SaveScope.Global, Entry.ModId));
+        byte[] previousSettingsFile = File.ReadAllBytes(settingsPath);
+        bool adjustedDelay;
+        bool persisted;
+        try
+        {
+            binding.Write(0.9);
+            binding.Save();
+            var saved = JsonSerializer.Deserialize<CardReminderConfig>(File.ReadAllBytes(settingsPath),
+                new JsonSerializerOptions { PropertyNameCaseInsensitive = true });
+            persisted = saved?.HoverZoomDelaySeconds == 0.9;
+            slot.EmitSignal(Control.SignalName.MouseEntered);
+            await DelaySeconds(0.70);
+            bool waitedForAdjustedDelay = IsApproxVec(visual.Scale, Vector2.One, 0.01f);
+            await DelaySeconds(0.42);
+            adjustedDelay = waitedForAdjustedDelay && IsApproxVec(visual.Scale, Vector2.One * 3f, 0.01f);
+        }
+        finally
+        {
+            binding.Write(previousDelay);
+            File.WriteAllBytes(settingsPath, previousSettingsFile);
+            slot.ForceClearHover();
+        }
+        RecordResult("TC-09", "手牌悬停延迟与取消", stayedSmall && canceled && enlarged && shrunk && targetingCanceled && adjustedDelay && persisted,
+            $"stayedSmall={stayedSmall}, canceled={canceled}, enlarged={enlarged}, shrunk={shrunk}, targetingCanceled={targetingCanceled}, adjustedDelay={adjustedDelay}, persisted={persisted}");
+    }
+
+    private static SliderModSettingsEntryDefinition GetHoverDelaySlider()
+        => ModSettingsRegistry.GetPages().Single(page => page.ModId == Entry.ModId)
+            .Sections.SelectMany(section => section.Entries)
+            .OfType<SliderModSettingsEntryDefinition>().Single(entry => entry.Id == "hover_zoom_delay");
+
+    private void RunTc10LocalizationCheck()
+    {
+        LocManager manager = LocManager.Instance;
+        string originalLanguage = manager.Language;
+        try
+        {
+            ModSettingsText settingsText = GetHoverDelaySlider().Label;
+            manager.SetLanguage("eng");
+            bool english = settingsText.Resolve() == "Hover zoom delay" && ShowMoreText.Seconds(0.5) == "0.5 s";
+            string englishPower = ShowMoreText.PowerName(ModelDb.Power<WeakPower>().Title, "");
+            manager.SetLanguage("zhs");
+            bool chinese = settingsText.Resolve() == "悬停放大延迟" && ShowMoreText.Get("hint_title") == "队友有减益卡牌";
+            manager.SetLanguage("zht");
+            bool traditional = settingsText.Resolve() == "手牌放大延遲";
+            manager.SetLanguage("fra");
+            bool fallback = settingsText.Resolve() == "Hover zoom delay" && ShowMoreText.Seconds(0.5) == "0.5 s" && englishPower == "Weak"
+                && ShowMoreText.PowerName(ModelDb.Power<WeakPower>().Title, "") == englishPower;
+            var legacy = JsonSerializer.Deserialize<CardReminderConfig>("""{"InterceptFirstPlayOnReminder":true}""")!;
+            bool migrated = !legacy.PauseFirstPlayOnReminder && legacy.HoverZoomDelaySeconds == 0.5;
+            RecordResult("TC-10", "游戏语言与英文回退", english && chinese && traditional && fallback && migrated,
+                $"english={english}, chinese={chinese}, traditional={traditional}, fallback={fallback}, migrated={migrated}");
+        }
+        finally
+        {
+            manager.SetLanguage(originalLanguage);
+        }
+    }
+
+    private async Task RunTc11OptInAndInvalidationCheckAsync()
+    {
+        Player? local = LocalContext.GetMe(RunManager.Instance?.DebugOnlyGetState());
+        ICombatState? combat = local?.Creature.CombatState;
+        ExecuteLocalConsole("energy 5");
+        ExecuteLocalConsole("card STRIKE_IRONCLAD");
+        await DelaySeconds(0.5);
+        Creature? enemy = combat?.HittableEnemies.Where(e => e.IsAlive)
+            .OrderBy(e => e.Powers.Any(power => power is VulnerablePower))
+            .ThenByDescending(e => e.CurrentHp).FirstOrDefault();
+        CardModel? attack = local?.PlayerCombatState?.Hand.Cards
+            .FirstOrDefault(c => c.Id.Entry == "STRIKE_IRONCLAD" && c.CanPlayTargeting(enemy));
+        if (attack == null || enemy == null || combat == null)
+        {
+            RecordResult("TC-11", "可选确认及过期机会清理", false, "No valid attack and target.");
+            return;
+        }
+
+        var config = ModDataStore.For(Entry.ModId).Get<CardReminderConfig>("settings");
+        bool previousMode = config.PauseFirstPlayOnReminder;
+        try
+        {
+            config.PauseFirstPlayOnReminder = true;
+            ReminderTurnState.Reset();
+            bool pausedFirstPlay = !attack.TryManualPlay(enemy) && PlayCardDebuffReminder.IsBlocking;
+            await DelaySeconds(0.25);
+            await CaptureScreenshotAsync("09_opt_in_confirmation.png");
+            string vulnerableName = ShowMoreText.PowerName(ModelDb.Power<VulnerablePower>().Title, "");
+            bool ShowsVulnerable() => FindNodeOfType<PlayCardDebuffReminder>(NGame.Instance!) is { } active
+                && FindAllNodesOfType<Label>(active).Any(label => label.Text == vulnerableName);
+            bool vulnerableWasShown = ShowsVulnerable();
+            int targetIndex = combat.Creatures.ToList().IndexOf(enemy);
+            string powerId = ModelDb.Power<VulnerablePower>().Id.Entry;
+            ExecuteLocalConsole($"power {powerId} 2 {targetIndex}");
+            bool applied = await WaitUntilAsync(() => enemy.Powers.Any(power => power is VulnerablePower { Amount: > 0 }), timeoutSec: 2);
+            bool lostVulnerable = await WaitUntilAsync(() => !ShowsVulnerable(), timeoutSec: 2);
+            bool retried = attack.TryManualPlay(enemy);
+            await DelaySeconds(0.2);
+            RecordResult("TC-11", "可选确认及过期机会清理", pausedFirstPlay && vulnerableWasShown && applied && lostVulnerable && retried,
+                $"pausedFirstPlay={pausedFirstPlay}, vulnerableWasShown={vulnerableWasShown}, applied={applied}, lostVulnerable={lostVulnerable}, secondPlayAllowed={retried}");
+        }
+        finally
+        {
+            config.PauseFirstPlayOnReminder = previousMode;
+            ReminderTurnState.Reset();
+        }
     }
 
     private async Task RunTc08HudOcclusionCheckAsync()
@@ -736,7 +883,7 @@ public sealed partial class CardReminderTestHarness : Node
 
         int nextSeq = _lastProcessedClientCmd + 1;
         string cmdPath = Path.Combine(_ipcDir, $"client_cmd_{nextSeq}.txt");
-        if (!File.Exists(cmdPath))
+        if (!File.Exists(cmdPath) || !IsRunHudReady() || RunManager.Instance.NetService is not { } netService)
         {
             return;
         }
@@ -772,24 +919,32 @@ public sealed partial class CardReminderTestHarness : Node
             Entry.Logger.Error($"[TestHarness-Client] IPC '{raw}' failed: {ex}");
         }
 
-        File.WriteAllText(Path.Combine(_ipcDir, $"client_ack_{nextSeq}.txt"), ackMsg, Encoding.UTF8);
+        WriteIpcMessage(ClientAckPath(nextSeq, netService.NetId), ackMsg);
     }
 
-    private async Task<string> SendClientCommandAsync(string instruction, double timeoutSec = 8.0)
+    private async Task SendClientCommandAsync(string instruction, double timeoutSec = 8.0)
     {
         int seq = ++_clientCmdSeq;
+        ulong hostId = RunManager.Instance.NetService.NetId;
+        var clientIds = RunManager.Instance.DebugOnlyGetState()!.Players
+            .Select(player => player.NetId).Where(id => id != hostId).ToArray();
+        string[] ackPaths = clientIds.Select(id => ClientAckPath(seq, id)).ToArray();
         string cmdPath = Path.Combine(_ipcDir, $"client_cmd_{seq}.txt");
-        string ackPath = Path.Combine(_ipcDir, $"client_ack_{seq}.txt");
-        File.WriteAllText(cmdPath, instruction, Encoding.UTF8);
+        WriteIpcMessage(cmdPath, instruction);
 
-        bool acked = await WaitUntilAsync(() => File.Exists(ackPath), timeoutSec);
-        if (!acked)
+        if (!await WaitUntilAsync(() => ackPaths.All(File.Exists), timeoutSec))
         {
-            Entry.Logger.Warn($"[TestHarness-Host] Timeout waiting for client ACK #{seq} ({instruction})");
-            return "TIMEOUT";
+            throw new TimeoutException($"Clients did not acknowledge command #{seq} ({instruction}).");
         }
+    }
 
-        return File.ReadAllText(ackPath, Encoding.UTF8);
+    private string ClientAckPath(int seq, ulong clientId) => Path.Combine(_ipcDir, $"client_ack_{seq}_{clientId}.txt");
+
+    private static void WriteIpcMessage(string path, string content)
+    {
+        string temporaryPath = path + ".tmp";
+        File.WriteAllText(temporaryPath, content, Encoding.UTF8);
+        File.Move(temporaryPath, path);
     }
 
     private static string ExecuteLocalConsole(string cmd)

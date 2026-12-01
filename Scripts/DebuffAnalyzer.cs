@@ -220,9 +220,16 @@ internal static class DebuffAnalyzer
             && playedCard.Type != CardType.Attack
             && !TargetsEnemy(playedCard.TargetType);
 
-        List<Creature> enemyScope = targetEnemy is { IsEnemy: true, IsAlive: true }
-            ? [targetEnemy]
-            : combatState.HittableEnemies.Where(static e => e.IsAlive).ToList();
+        List<Creature> enemyScope = combatState.HittableEnemies
+            .Where(enemy => enemy.IsAlive && (targetEnemy is not { IsEnemy: true } || ReferenceEquals(enemy, targetEnemy)))
+            .ToList();
+        if (enemyScope.Count == 0)
+        {
+            return results;
+        }
+
+        bool playedCardAppliesVulnerable = playedCard is { TargetType: TargetType.AnyEnemy or TargetType.AllEnemies }
+            && AnalyzeCard(playedCard).Debuffs.Any(debuff => debuff.Category == DebuffCategory.Vulnerable);
 
         foreach (Player teammate in combatState.Players)
         {
@@ -236,7 +243,7 @@ internal static class DebuffAnalyzer
                 continue;
             }
 
-            if (onlyPlayable && CombatManager.Instance.IsPlayerReadyToEndTurn(teammate))
+            if (CombatManager.Instance.IsPlayerReadyToEndTurn(teammate))
             {
                 continue;
             }
@@ -271,15 +278,15 @@ internal static class DebuffAnalyzer
                         continue;
                     }
 
-                    // Playing a non-attack card that does not target any enemy (e.g. Defend / draw)
-                    // does not benefit from waiting for Vulnerable (which only amplifies damage to enemies).
-                    if (isNonEnemyNonAttackCard && debuff.Category == DebuffCategory.Vulnerable)
+                    // Skip Vulnerable advice for support cards and plays that already supply it.
+                    if (debuff.Category == DebuffCategory.Vulnerable && (isNonEnemyNonAttackCard || playedCardAppliesVulnerable))
                     {
                         continue;
                     }
 
                     // For duration debuffs (Vulnerable/Weak), skip only if every enemy in scope already has it.
-                    if (ShouldSkipBecauseAlreadyApplied(debuff, enemyScope))
+                    if (ShouldSkipBecauseAlreadyApplied(debuff, enemyScope)
+                        || !MeetsAdditionalReminderConditions(localPlayer, teammate, playedCard, card, debuff, enemyScope))
                     {
                         continue;
                     }
@@ -382,6 +389,11 @@ internal static class DebuffAnalyzer
             return pcs.HasEnoughResourcesFor(card, out _);
         }
     }
+
+    // Reserved for confirmed rules for Weak, Poison, Doom and similar effects.
+    private static bool MeetsAdditionalReminderConditions(
+        Player localPlayer, Player teammate, CardModel? playedCard, CardModel debuffCard,
+        DebuffInfo debuff, IReadOnlyList<Creature> enemies) => true;
 
     private static bool ShouldSkipBecauseAlreadyApplied(DebuffInfo debuff, List<Creature> enemies)
     {
@@ -513,7 +525,7 @@ internal static class DebuffAnalyzer
         string title;
         try
         {
-            title = power.Title.GetFormattedText();
+            title = ShowMoreText.PowerName(power.Title, power.Id.Entry);
             if (string.IsNullOrWhiteSpace(title))
             {
                 title = fallbackTitle ?? power.Id.Entry;

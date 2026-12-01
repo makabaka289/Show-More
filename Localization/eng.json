@@ -1,0 +1,23 @@
+{
+  "title": "Teammate Hands and Debuff Reminders",
+  "brand": "ShowMore",
+  "display": "Player List",
+  "show_gold_potions": "Show teammate gold and potions",
+  "show_teammate_cards": "Show teammate hands",
+  "show_own_cards": "Show your hand beside your name",
+  "card_scale": "Hand card size",
+  "hover_zoom": "Zoom hovered cards to 3×",
+  "hover_zoom_delay": "Hover zoom delay",
+  "seconds": "{0:0.0} s",
+  "reminders": "Debuff Reminders",
+  "enable_reminder": "Show teammate debuff reminders when you play",
+  "intercept_first_play": "Pause the first eligible play each turn",
+  "intercept_description": "Shows a confirmation reminder. Dismiss it and play the card again to continue.",
+  "only_playable_debuffs": "Only show debuff cards teammates can play",
+  "trigger_scope": "Cards that trigger reminders",
+  "all_cards": "Any card",
+  "attack_cards": "Attacks only",
+  "hint_title": "Teammate Debuffs Available",
+  "has_debuff": "has",
+  "paused_hint": "Play paused. Click to close, then play the card again."
+}

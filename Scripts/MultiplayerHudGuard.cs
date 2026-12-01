@@ -18,9 +18,9 @@ internal static class MultiplayerHudGuard
     /// True when a modal/fullscreen UI screen is open over the combat room
     /// (Map, Capstone, OverlayStack, or our own Debuff Reminder overlay).
     /// </summary>
-    public static bool IsScreenObscuringHud()
+    public static bool IsScreenObscuringHud(bool includeReminder = true)
     {
-        if (PlayCardDebuffReminder.IsShowing)
+        if (includeReminder && PlayCardDebuffReminder.IsBlocking)
         {
             return true;
         }
@@ -47,9 +47,9 @@ internal static class MultiplayerHudGuard
     /// True when the multiplayer HUD is obscured by another screen OR the vanilla
     /// MultiplayerPlayerContainer itself is hidden / animated off-screen (e.g. AnimHide).
     /// </summary>
-    public static bool IsHudObscuredOrHidden()
+    public static bool IsHudObscuredOrHidden(bool includeReminder = true)
     {
-        if (IsScreenObscuringHud())
+        if (IsScreenObscuringHud(includeReminder))
         {
             return true;
         }

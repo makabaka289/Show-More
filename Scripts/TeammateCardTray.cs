@@ -3,7 +3,9 @@ using System.Collections.Generic;
 using Godot;
 using MegaCrit.Sts2.Core.Entities.Players;
 using MegaCrit.Sts2.Core.Models;
+using MegaCrit.Sts2.Core.Nodes;
 using MegaCrit.Sts2.Core.Nodes.Cards;
+using MegaCrit.Sts2.Core.Nodes.Combat;
 
 namespace CardReminder.Scripts;
 
@@ -19,6 +21,7 @@ public sealed partial class TeammateCardTray : Control
     private const double SequentialStaggerSeconds = 0.075;
 
     private HBoxContainer _row = null!;
+    private NTargetManager? _targetManager;
     private readonly List<TeammateCardSlot> _activeSlots = [];
     private readonly Dictionary<CardModel, TeammateCardSlot> _slotsByModel = new(ReferenceEqualityComparer.Instance);
     private int _hoveredSlotCount;
@@ -94,10 +97,21 @@ public sealed partial class TeammateCardTray : Control
         };
         _row.AddThemeConstantOverride("separation", (int)DefaultHorizontalGap);
         AddChild(_row);
+
+        _targetManager = NRun.Instance?.GlobalUi?.TargetManager;
+        if (_targetManager != null)
+        {
+            _targetManager.TargetingBegan += ClearCardHovers;
+        }
     }
 
     public override void _ExitTree()
     {
+        if (GodotObject.IsInstanceValid(_targetManager))
+        {
+            _targetManager!.TargetingBegan -= ClearCardHovers;
+        }
+
         _trayFadeTween?.Kill();
         ClearSlotsImmediate();
         base._ExitTree();
@@ -393,6 +407,17 @@ public sealed partial class TeammateCardTray : Control
                 SetTrayHeight(0f);
             }
         }));
+    }
+
+    private void ClearCardHovers()
+    {
+        foreach (TeammateCardSlot slot in _activeSlots)
+        {
+            if (GodotObject.IsInstanceValid(slot))
+            {
+                slot.ForceClearHover();
+            }
+        }
     }
 
     private void OnSlotHoverChanged(bool hovered)

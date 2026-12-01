@@ -14,7 +14,7 @@
 脚本会自动完成：
 1. 编译 Release 并安装到游戏 `mods\CardReminder`（可用 `-SkipBuild` 跳过）
 2. 本地免 Steam 启动 2 个真实游戏实例（Host + Client，通过本地 ENet `127.0.0.1:33771` 联机，可用 `-Players 3` / `-Players 4` 扩展至 3/4 人）
-3. 自动在选人界面就绪开局，依次执行 `TC-01` ~ `TC-08` 全部实机断言
+3. 自动在选人界面就绪开局，依次执行 `TC-01` ~ `TC-11` 全部实机断言
 4. 在每个关键节点截取真实游戏画面 PNG，输出结构化报告：
    - `test-artifacts/<timestamp>/report.md`（人类可读摘要）
    - `test-artifacts/<timestamp>/report.json`（机器可读详细测量数据）
@@ -44,9 +44,9 @@
 
 ---
 
-## 3. 标准回归用例矩阵（TC-01 ~ TC-08）
+## 3. 标准回归用例矩阵（TC-01 ~ TC-11）
 
-每次迭代至少应通过以下 8 项实机用例（新增功能按编号递增 `TC-09+`）：
+每次迭代至少应通过以下 11 项实机用例（新增功能按编号递增 `TC-12+`）：
 
 | 编号 | 测试项 | 触发方式（真实联机） | 自动断言 + 截图验收标准 | 对应问题 |
 | --- | --- | --- | --- | --- |
@@ -56,8 +56,11 @@
 | **TC-04** | 敌方给卡牌上的 Debuff 全用 Icon、无汉字 | 战斗中 Client 对手牌施加多种敌方异常（`afflict BOUND/ENTANGLED/GALVANIZED/HEXED/RINGING/SMOG/TAINTED`） | 所有异常卡牌均在 `DebuffBadgeColumn` 中渲染非空 `TextureRect` 图标，**`Label` 数量为 0**（杜绝汉字）；且 `CollectTeammateDebuffs` 不因卡牌自身异常产生误提醒 | Bug #3 |
 | **TC-05** | 卡牌 Debuff 角标竖直排列 | Client 生成 `SHOCKWAVE`（易伤+虚弱）并对其施加 `afflict ENTANGLED`（3 个 Debuff） | `DebuffBadgeColumn` 为 `VBoxContainer`；角标数量 `>= 2`；相邻角标满足 `badge[i+1].GlobalPosition.Y > badge[i].GlobalPosition.Y` 且 `|ΔX| <= 1px`（严格竖直排布，不遮挡牌名/费用） | Bug #4 |
 | **TC-06** | 场景切换时金币 Icon 水平零偏移 | 持续采样 `goldIcon.GlobalPosition.X` 与 `_resourceBar.Position.X`：初始房间 → Client 开关地图（触发 `LocationContainer` 显隐与 0.4s 淡出）→ `room MONSTER` 进战（含 0s/0.2s/0.6s/1.2s）→ `gold 123` → `room SHOP` → 再次 `room MONSTER` | 全程所有采样点 `max(X) - min(X) < 0.5px`，**零像素左移/抖动** | Bug #5 |
-| **TC-07** | 出牌 Debuff 提醒弹窗与防误出拦截 | 战斗中队友持有可打出的 `SHOCKWAVE`，Host 尝试打出攻击牌 | 首次 `TryManualPlay` 返回 `false` 且 `PlayCardDebuffReminder.IsShowing == true`（弹窗截屏）；关闭弹窗后再次打出同一张牌返回 `true` 直接放行 | 核心提醒功能 |
-| **TC-08** | 模态界面遮挡守卫 | 战斗中 Host 打开/关闭地图 `NMapScreen` | 打开地图时 `_cardTray.Visible == false` 且 `IsObscured == true`；关闭地图后自动恢复可见 | 4P 遮挡修复回归 |
+| **TC-07** | 非阻塞提醒与回合去重 | 队友持有可打出的 `SHOCKWAVE` 时，Host 连续打出两张攻击牌 | 首张及后续攻击通过。提示显示队友名称，界面不接收输入，手牌托盘保持可见。同一机会在本回合内不会再次提示。 | 轻提示 |
+| **TC-08** | 模态界面遮挡守卫 | 战斗中 Host 打开和关闭地图 `NMapScreen` | 打开地图时 `_cardTray.Visible == false` 且 `IsObscured == true`，关地图后恢复可见 | 4P 遮挡修复回归 |
+| **TC-09** | 手牌悬停延迟与取消 | 用真实联机手牌槽的鼠标信号模拟短暂和持续悬停 | 默认设置保持小图，提前离开或进入选目标时取消，持续停留放大 3 倍。通过设置滑条改为 0.9 秒后按新延迟触发，并写入全局配置。 | 悬停放大 |
+| **TC-10** | 游戏语言与英文回退 | 通过原生本地化管理器切换简中、繁中、英语及法语 | 设置与提醒词条随语言变化，法语环境使用英文词条、数值格式和游戏减益名称。旧配置载入后默认使用轻提示，延迟默认 0.5 秒。 | 本地化和配置兼容 |
+| **TC-11** | 可选确认及过期机会清理 | 开启首次确认，打出攻击牌后使用原生调试命令给目标施加易伤 | 第一次出牌被可选的确认弹窗暂停，目标获得易伤后对应条目自动消失，再次打牌直接通过。 | 可选确认及提醒生命周期 |
 
 ---
 

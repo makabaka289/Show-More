@@ -28,6 +28,7 @@
 
   <ItemGroup>
     <Content Include="CardReminder.json" CopyToOutputDirectory="PreserveNewest" />
+    <EmbeddedResource Include="Localization/*.json" />
   </ItemGroup>
 
   <ItemGroup>

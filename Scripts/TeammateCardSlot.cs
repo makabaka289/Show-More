@@ -6,8 +6,8 @@ using MegaCrit.Sts2.Core.Entities.UI;
 using MegaCrit.Sts2.Core.Helpers;
 using MegaCrit.Sts2.Core.HoverTips;
 using MegaCrit.Sts2.Core.Models;
+using MegaCrit.Sts2.Core.Nodes;
 using MegaCrit.Sts2.Core.Nodes.Cards;
-using MegaCrit.Sts2.Core.Nodes.Combat;
 using MegaCrit.Sts2.Core.Nodes.HoverTips;
 
 namespace CardReminder.Scripts;
@@ -43,6 +43,7 @@ public sealed partial class TeammateCardSlot : Control
     private Color? _cachedPrimaryColor;
     private string _cachedDebuffSignature = string.Empty;
     private int _cachedVanillaGlowState;
+    private Tween? _hoverDelayTween;
     private Tween? _zoomTween;
     private Tween? _pulseTween;
     private Tween? _transitionTween;
@@ -108,6 +109,7 @@ public sealed partial class TeammateCardSlot : Control
 
         MouseEntered -= OnMouseEntered;
         MouseExited -= OnMouseExited;
+        CancelPendingHover();
         _zoomTween?.Kill();
         _pulseTween?.Kill();
         _transitionTween?.Kill();
@@ -139,6 +141,7 @@ public sealed partial class TeammateCardSlot : Control
 
     public void ClearHoverBeforeDetach()
     {
+        CancelPendingHover();
         NHoverTipSet.Remove(this);
         if (_isHovered)
         {
@@ -240,13 +243,7 @@ public sealed partial class TeammateCardSlot : Control
 
         _isExiting = true;
         MouseFilter = MouseFilterEnum.Ignore;
-        NHoverTipSet.Remove(this);
-
-        if (_isHovered)
-        {
-            _isHovered = false;
-            HoverStateChanged?.Invoke(false);
-        }
+        ClearHoverBeforeDetach();
 
         if (!IsNodeReady() || !IsInsideTree())
         {
@@ -675,18 +672,46 @@ public sealed partial class TeammateCardSlot : Control
         }
     }
 
+    private bool CanShowHover()
+        => !_isExiting && _isInteractable && IsVisibleInTree()
+            && !NHoverTipSet.shouldBlockHoverTips
+            && NRun.Instance?.GlobalUi?.TargetManager?.IsInSelection != true
+            && !MultiplayerHudGuard.IsHudObscuredOrHidden();
+
     private void OnMouseEntered()
     {
-        if (_isExiting
-            || !_isInteractable
-            || !IsVisibleInTree()
-            || NHoverTipSet.shouldBlockHoverTips
-            || NTargetManager.Instance.IsInSelection
-            || MultiplayerHudGuard.IsHudObscuredOrHidden())
+        if (_isHovered || _hoverDelayTween != null || !CanShowHover())
         {
             return;
         }
 
+        double delay = CardReminderSettings.HoverZoomEnabled ? CardReminderSettings.HoverZoomDelaySeconds : 0;
+        if (delay <= 0)
+        {
+            ShowHover();
+            return;
+        }
+
+        _hoverDelayTween = CreateTween().SetIgnoreTimeScale();
+        _hoverDelayTween.TweenInterval(delay);
+        _hoverDelayTween.TweenCallback(Callable.From(() =>
+        {
+            _hoverDelayTween = null;
+            if (CanShowHover())
+            {
+                ShowHover();
+            }
+        }));
+    }
+
+    private void CancelPendingHover()
+    {
+        _hoverDelayTween?.Kill();
+        _hoverDelayTween = null;
+    }
+
+    private void ShowHover()
+    {
         _isHovered = true;
         HoverStateChanged?.Invoke(true);
 
@@ -737,17 +762,12 @@ public sealed partial class TeammateCardSlot : Control
 
     private void OnMouseExited()
     {
-        if (_isExiting)
+        bool hadActiveHover = _isHovered;
+        ClearHoverBeforeDetach();
+        if (!hadActiveHover || _isExiting || ZIndex == 0)
         {
             return;
         }
-
-        if (_isHovered)
-        {
-            _isHovered = false;
-            HoverStateChanged?.Invoke(false);
-        }
-        NHoverTipSet.Remove(this);
 
         _zoomTween?.Kill();
         _zoomTween = CreateTween().SetParallel();
