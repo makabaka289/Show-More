@@ -27,7 +27,7 @@ if (-not (Test-Path -LiteralPath $exePath)) {
 
 if (-not $SkipBuild) {
     Write-Host "=== [1/3] 编译并部署 Mod ($Configuration) ===" -ForegroundColor Cyan
-    & (Join-Path $PSScriptRoot "build.ps1") -Configuration $Configuration -Install
+    & (Join-Path $PSScriptRoot "build.ps1") -Configuration $Configuration -Install -IncludeTestHarness:(-not $Interactive)
     if ($LASTEXITCODE -ne 0) {
         throw "构建或部署失败。"
     }

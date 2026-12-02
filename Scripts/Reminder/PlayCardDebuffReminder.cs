@@ -8,97 +8,41 @@ using MegaCrit.Sts2.Core.Nodes;
 namespace CardReminder.Scripts;
 
 /// <summary>
-/// Shows teammate debuffs as a passive hint or an opt-in play confirmation.
+/// Shows teammate synergy effects as a passive hint or an opt-in play confirmation.
+/// Layout: [Character Icon] [Player Name] 有 [Buff/Debuff Icon(s)]
 /// </summary>
 public sealed partial class PlayCardDebuffReminder : Control
 {
-    private static PlayCardDebuffReminder? _activeOverlay;
-
     private const ulong DismissGraceMsec = 120uL;
-    private const ulong PassiveLifetimeMsec = 3000uL;
-    private const double RefreshIntervalSeconds = 0.2;
+    private const double PassiveLifetimeSeconds = 3.0;
     private const float MaxPlayerNameWidth = 220f;
-    private const float MaxDebuffFlowWidth = 420f;
-
-    public static event Action? OverlayVisibilityChanged;
+    private const float MaxIconFlowWidth = 280f;
+    private const float PillIconSize = 24f;
 
     private Control _anchorBox = null!;
     private VBoxContainer? _rootColumn;
-    private Func<IReadOnlyList<TeammateDebuffSummary>> _collectCurrent = null!;
-    private HashSet<(ulong, string)> _shownKeys = new();
-    private string? _language;
-    private bool _wasPlayIntercepted;
-    private double _untilRefresh = RefreshIntervalSeconds;
     private PanelContainer _cardPanel = null!;
+    private Tween? _toastLifetime;
+    private bool _wasPlayIntercepted;
     private bool _dismissing;
     private ulong _shownAtMsec;
 
-    public static bool IsShowing => _activeOverlay != null && GodotObject.IsInstanceValid(_activeOverlay) && _activeOverlay.IsInsideTree() && !_activeOverlay._dismissing;
+    internal event Action<PlayCardDebuffReminder>? Closed;
 
-    public static bool IsBlocking => IsShowing && _activeOverlay!._wasPlayIntercepted;
+    internal bool IsShowing => IsInsideTree() && !_dismissing;
 
-    internal static bool Show(
-        IReadOnlyList<TeammateDebuffSummary> opportunities, IReadOnlyList<TeammateDebuffSummary> current,
-        bool wasPlayIntercepted, Func<IReadOnlyList<TeammateDebuffSummary>> collectCurrent)
+    internal static PlayCardDebuffReminder? Create(
+        IReadOnlyList<TeammateDebuffSummary> teammates, bool wasPlayIntercepted)
     {
-        if (opportunities.Count == 0)
-        {
-            return false;
-        }
-
-        if (IsShowing)
-        {
-            if (IsBlocking || wasPlayIntercepted)
-            {
-                return false;
-            }
-
-            PlayCardDebuffReminder active = _activeOverlay!;
-            active._shownKeys.UnionWith(GetKeys(opportunities));
-            active._collectCurrent = collectCurrent;
-            active._shownAtMsec = Time.GetTicksMsec();
-            active.RefreshRows(current, force: true);
-            return true;
-        }
-
         if (ResolveOverlayHost() is not { } host)
         {
-            return false;
+            return null;
         }
 
-        DismissActive();
-        var overlay = new PlayCardDebuffReminder
-        {
-            _wasPlayIntercepted = wasPlayIntercepted,
-            _collectCurrent = collectCurrent,
-            _shownKeys = GetKeys(opportunities),
-            _language = ShowMoreText.CurrentLanguage
-        };
-        overlay.BuildContent(opportunities);
+        var overlay = new PlayCardDebuffReminder { _wasPlayIntercepted = wasPlayIntercepted };
+        overlay.BuildContent(teammates);
         host.AddChild(overlay);
-        _activeOverlay = overlay;
-        if (wasPlayIntercepted)
-        {
-            OverlayVisibilityChanged?.Invoke();
-        }
-
-        return true;
-    }
-
-    public static void DismissActive()
-    {
-        bool wasBlocking = IsBlocking;
-        if (_activeOverlay != null && GodotObject.IsInstanceValid(_activeOverlay))
-        {
-            _activeOverlay.Hide();
-            _activeOverlay.SetProcessInput(false);
-            _activeOverlay.QueueFree();
-        }
-        _activeOverlay = null;
-        if (wasBlocking)
-        {
-            OverlayVisibilityChanged?.Invoke();
-        }
+        return overlay;
     }
 
     public override void _Ready()
@@ -139,6 +83,20 @@ public sealed partial class PlayCardDebuffReminder : Control
                 .SetTrans(Tween.TransitionType.Back)
                 .SetEase(Tween.EaseType.Out);
         }
+        RestartToastLifetime();
+    }
+
+    internal void RestartToastLifetime()
+    {
+        if (_wasPlayIntercepted || _dismissing)
+        {
+            return;
+        }
+
+        _toastLifetime?.Kill();
+        _toastLifetime = CreateTween().SetPauseMode(Tween.TweenPauseMode.Process).SetIgnoreTimeScale();
+        _toastLifetime.TweenInterval(PassiveLifetimeSeconds);
+        _toastLifetime.TweenCallback(Callable.From(Dismiss));
     }
 
     public override void _ExitTree()
@@ -151,71 +109,13 @@ public sealed partial class PlayCardDebuffReminder : Control
         {
             _cardPanel.Resized -= CenterCardPanelPivot;
         }
-        bool wasActive = _activeOverlay == this;
-        if (wasActive)
+        if (!_dismissing)
         {
-            _activeOverlay = null;
+            _dismissing = true;
+            Closed?.Invoke(this);
         }
         base._ExitTree();
-        if (wasActive && _wasPlayIntercepted && !_dismissing)
-        {
-            OverlayVisibilityChanged?.Invoke();
-        }
     }
-
-    public override void _Process(double delta)
-    {
-        if (_activeOverlay != this || _dismissing)
-        {
-            return;
-        }
-
-        if ((!_wasPlayIntercepted && Time.GetTicksMsec() - _shownAtMsec >= PassiveLifetimeMsec)
-            || MultiplayerHudGuard.IsHudObscuredOrHidden(includeReminder: false))
-        {
-            DismissActive();
-            return;
-        }
-
-        _untilRefresh -= delta;
-        if (_untilRefresh > 0)
-        {
-            return;
-        }
-
-        _untilRefresh = RefreshIntervalSeconds;
-        try
-        {
-            RefreshRows(_collectCurrent());
-        }
-        catch (Exception ex)
-        {
-            DismissActive();
-            Entry.Logger.Warn($"[PlayCardDebuffReminder] Could not refresh reminder: {ex.Message}");
-        }
-    }
-
-    private void RefreshRows(IReadOnlyList<TeammateDebuffSummary> current, bool force = false)
-    {
-        List<TeammateDebuffSummary> visible = ReminderTurnState.Filter(current, (id, power) => _shownKeys.Contains((id, power)));
-        if (visible.Count == 0)
-        {
-            DismissActive();
-            return;
-        }
-
-        var keys = GetKeys(visible);
-        string? language = ShowMoreText.CurrentLanguage;
-        if (force || !keys.SetEquals(_shownKeys) || language != _language)
-        {
-            _shownKeys = keys;
-            _language = language;
-            RenderRows(visible);
-        }
-    }
-
-    private static HashSet<(ulong, string)> GetKeys(IEnumerable<TeammateDebuffSummary> teammates)
-        => teammates.SelectMany(teammate => teammate.Debuffs.Select(debuff => (teammate.Player.NetId, debuff.PowerId))).ToHashSet();
 
     public override void _Input(InputEvent @event)
     {
@@ -252,7 +152,7 @@ public sealed partial class PlayCardDebuffReminder : Control
             || @event is InputEventKey { Pressed: true, Keycode: Key.Escape or Key.Space or Key.Enter }
             || isGamepadDismissAction)
         {
-            DismissWithFade();
+            Close(fade: true);
         }
     }
 
@@ -279,12 +179,14 @@ public sealed partial class PlayCardDebuffReminder : Control
             AcceptEvent();
             if (Time.GetTicksMsec() - _shownAtMsec >= DismissGraceMsec)
             {
-                DismissWithFade();
+                Close(fade: true);
             }
         }
     }
 
-    private void DismissWithFade()
+    internal void Dismiss() => Close(fade: false);
+
+    private void Close(bool fade)
     {
         if (_dismissing)
         {
@@ -292,21 +194,25 @@ public sealed partial class PlayCardDebuffReminder : Control
         }
 
         _dismissing = true;
+        _toastLifetime?.Kill();
         MouseFilter = MouseFilterEnum.Ignore;
         SetProcessInput(false);
-        OverlayVisibilityChanged?.Invoke();
 
-        Tween tween = CreateTween();
-        tween.TweenProperty(this, "modulate:a", 0f, 0.10)
-            .SetTrans(Tween.TransitionType.Quad)
-            .SetEase(Tween.EaseType.Out);
-        tween.TweenCallback(Callable.From(() =>
+        if (fade)
         {
-            if (GodotObject.IsInstanceValid(this))
-            {
-                QueueFree();
-            }
-        }));
+            Tween tween = CreateTween();
+            tween.TweenProperty(this, "modulate:a", 0f, 0.10)
+                .SetTrans(Tween.TransitionType.Quad)
+                .SetEase(Tween.EaseType.Out);
+            tween.TweenCallback(Callable.From(QueueFree));
+        }
+        else
+        {
+            Hide();
+            QueueFree();
+        }
+
+        Closed?.Invoke(this);
     }
 
     private void BuildContent(IReadOnlyList<TeammateDebuffSummary> teammates)
@@ -343,10 +249,10 @@ public sealed partial class PlayCardDebuffReminder : Control
         {
             BgColor = new Color(0.11f, 0.09f, 0.12f, 0.96f),
             BorderColor = new Color(0.84f, 0.65f, 0.36f, 0.95f),
-            ContentMarginLeft = _wasPlayIntercepted ? 24 : 12,
-            ContentMarginRight = _wasPlayIntercepted ? 24 : 12,
-            ContentMarginTop = _wasPlayIntercepted ? 16 : 8,
-            ContentMarginBottom = _wasPlayIntercepted ? 16 : 8,
+            ContentMarginLeft = _wasPlayIntercepted ? 22 : 12,
+            ContentMarginRight = _wasPlayIntercepted ? 22 : 12,
+            ContentMarginTop = _wasPlayIntercepted ? 14 : 8,
+            ContentMarginBottom = _wasPlayIntercepted ? 14 : 8,
             ShadowColor = new Color(0f, 0f, 0f, 0.65f),
             ShadowSize = 14,
             ShadowOffset = new Vector2(0f, 6f)
@@ -359,7 +265,7 @@ public sealed partial class PlayCardDebuffReminder : Control
         RenderRows(teammates);
     }
 
-    private void RenderRows(IReadOnlyList<TeammateDebuffSummary> teammates)
+    internal void RenderRows(IReadOnlyList<TeammateDebuffSummary> teammates)
     {
         if (_rootColumn != null)
         {
@@ -371,33 +277,11 @@ public sealed partial class PlayCardDebuffReminder : Control
         {
             MouseFilter = MouseFilterEnum.Ignore
         };
-        rootColumn.AddThemeConstantOverride("separation", _wasPlayIntercepted ? 10 : 4);
+        rootColumn.AddThemeConstantOverride("separation", _wasPlayIntercepted ? 10 : 6);
         _cardPanel.AddChild(rootColumn);
         _rootColumn = rootColumn;
 
-        // Header
-        var titleLabel = new Label
-        {
-            Text = ShowMoreText.Get("hint_title"),
-            HorizontalAlignment = HorizontalAlignment.Center,
-            MouseFilter = MouseFilterEnum.Ignore
-        };
-        titleLabel.AddThemeColorOverride("font_color", StsColors.gold);
-        titleLabel.AddThemeFontSizeOverride("font_size", _wasPlayIntercepted ? 22 : 18);
-        rootColumn.AddChild(titleLabel);
-
-        if (_wasPlayIntercepted)
-        {
-            var sep = new Panel
-            {
-                CustomMinimumSize = new Vector2(280f, 1f),
-                MouseFilter = MouseFilterEnum.Ignore
-            };
-            sep.AddThemeStyleboxOverride("panel", new StyleBoxFlat { BgColor = new Color(0.84f, 0.65f, 0.36f, 0.35f) });
-            rootColumn.AddChild(sep);
-        }
-
-        float maxDebuffWidth = _wasPlayIntercepted ? MaxDebuffFlowWidth : 250f;
+        float maxFlowWidth = _wasPlayIntercepted ? MaxIconFlowWidth : 210f;
         Font? measureFont = ThemeDB.FallbackFont;
         foreach (TeammateDebuffSummary teammate in teammates)
         {
@@ -453,25 +337,19 @@ public sealed partial class PlayCardDebuffReminder : Control
             hasLabel.AddThemeFontSizeOverride("font_size", 19);
             row.AddChild(hasLabel);
 
-            float estimatedPillsWidth = 0f;
             var pills = new List<Control>(teammate.Debuffs.Count);
             foreach (DebuffInfo debuff in teammate.Debuffs)
             {
-                Control pill = CreateDebuffPill(debuff);
-                pills.Add(pill);
-                float textWidth = measureFont != null
-                    ? measureFont.GetStringSize(debuff.DisplayName, HorizontalAlignment.Left, -1, 18).X
-                    : debuff.DisplayName.Length * 18f;
-                float iconExtra = debuff.Icon != null ? 27f : 0f;
-                float pillWidth = Math.Max(pill.GetCombinedMinimumSize().X, textWidth + iconExtra + 26f);
-                estimatedPillsWidth += pillWidth + 6f;
+                pills.Add(CreateDebuffPill(debuff));
             }
 
-            if (teammate.Debuffs.Count > 3 || (teammate.Debuffs.Count > 1 && estimatedPillsWidth > maxDebuffWidth))
+            const float estimatedPillWidth = PillIconSize + 18f;
+            float estimatedTotalWidth = pills.Count * estimatedPillWidth;
+            if (pills.Count > 5 || (pills.Count > 1 && estimatedTotalWidth > maxFlowWidth))
             {
                 var flow = new HFlowContainer
                 {
-                    CustomMinimumSize = new Vector2(maxDebuffWidth, 0f),
+                    CustomMinimumSize = new Vector2(maxFlowWidth, 0f),
                     SizeFlagsVertical = SizeFlags.ShrinkCenter,
                     MouseFilter = MouseFilterEnum.Ignore
                 };
@@ -496,6 +374,14 @@ public sealed partial class PlayCardDebuffReminder : Control
 
         if (_wasPlayIntercepted)
         {
+            var sep = new Panel
+            {
+                CustomMinimumSize = new Vector2(240f, 1f),
+                MouseFilter = MouseFilterEnum.Ignore
+            };
+            sep.AddThemeStyleboxOverride("panel", new StyleBoxFlat { BgColor = new Color(0.84f, 0.65f, 0.36f, 0.35f) });
+            rootColumn.AddChild(sep);
+
             var hintLabel = new Label
             {
                 Text = ShowMoreText.Get("paused_hint"),
@@ -512,16 +398,18 @@ public sealed partial class PlayCardDebuffReminder : Control
     {
         var pill = new PanelContainer
         {
+            Name = $"EffectPill_{debuff.PowerId.Replace('.', '_')}",
             SizeFlagsVertical = SizeFlags.ShrinkCenter,
             MouseFilter = MouseFilterEnum.Ignore
         };
+        pill.SetMeta("power_id", debuff.PowerId);
 
         var style = new StyleBoxFlat
         {
             BgColor = new Color(debuff.HighlightColor.R * 0.22f, debuff.HighlightColor.G * 0.22f, debuff.HighlightColor.B * 0.22f, 0.92f),
             BorderColor = debuff.HighlightColor,
-            ContentMarginLeft = 8,
-            ContentMarginRight = 10,
+            ContentMarginLeft = 4,
+            ContentMarginRight = 4,
             ContentMarginTop = 4,
             ContentMarginBottom = 4
         };
@@ -529,37 +417,33 @@ public sealed partial class PlayCardDebuffReminder : Control
         style.SetCornerRadiusAll(8);
         pill.AddThemeStyleboxOverride("panel", style);
 
-        var inner = new HBoxContainer
-        {
-            MouseFilter = MouseFilterEnum.Ignore
-        };
-        inner.AddThemeConstantOverride("separation", 5);
-
-        if (debuff.Icon != null)
+        Texture2D? iconTexture = debuff.Icon ?? DebuffVisualCatalog.ResolveMissingDebuffIcon();
+        if (iconTexture != null)
         {
             var icon = new TextureRect
             {
-                Texture = debuff.Icon,
-                CustomMinimumSize = new Vector2(22f, 22f),
+                Texture = iconTexture,
+                CustomMinimumSize = new Vector2(PillIconSize, PillIconSize),
                 ExpandMode = TextureRect.ExpandModeEnum.IgnoreSize,
                 StretchMode = TextureRect.StretchModeEnum.KeepAspectCentered,
                 SizeFlagsVertical = SizeFlags.ShrinkCenter,
                 MouseFilter = MouseFilterEnum.Ignore
             };
-            inner.AddChild(icon);
+            pill.AddChild(icon);
+        }
+        else
+        {
+            var fallbackDot = new Panel
+            {
+                CustomMinimumSize = new Vector2(PillIconSize, PillIconSize),
+                MouseFilter = MouseFilterEnum.Ignore
+            };
+            var dotStyle = new StyleBoxFlat { BgColor = debuff.HighlightColor };
+            dotStyle.SetCornerRadiusAll(8);
+            fallbackDot.AddThemeStyleboxOverride("panel", dotStyle);
+            pill.AddChild(fallbackDot);
         }
 
-        var nameLabel = new Label
-        {
-            Text = debuff.DisplayName,
-            VerticalAlignment = VerticalAlignment.Center,
-            MouseFilter = MouseFilterEnum.Ignore
-        };
-        nameLabel.AddThemeColorOverride("font_color", debuff.HighlightColor.Lightened(0.20f));
-        nameLabel.AddThemeFontSizeOverride("font_size", 18);
-        inner.AddChild(nameLabel);
-
-        pill.AddChild(inner);
         return pill;
     }
 

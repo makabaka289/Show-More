@@ -2,14 +2,11 @@ using System;
 using System.Collections.Generic;
 using Godot;
 using MegaCrit.Sts2.Core.Context;
-using MegaCrit.Sts2.Core.Entities.Multiplayer;
 using MegaCrit.Sts2.Core.Entities.Players;
 using MegaCrit.Sts2.Core.Helpers;
 using MegaCrit.Sts2.Core.HoverTips;
 using MegaCrit.Sts2.Core.Models;
-using MegaCrit.Sts2.Core.Multiplayer.Game.Lobby;
 using MegaCrit.Sts2.Core.Nodes.HoverTips;
-using MegaCrit.Sts2.Core.Runs;
 
 namespace CardReminder.Scripts;
 
@@ -30,8 +27,7 @@ public sealed partial class TeammateResourceBar : HBoxContainer
     private static Texture2D? _cachedGoldTexture;
 
     private Player? _player;
-    private RunLobby? _subscribedLobby;
-    private bool _subscribedRoomEntered;
+    private Player? _subscribedPlayer;
     private Control _goldContainer = null!;
     private Label _goldLabel = null!;
     private Control _potionZone = null!;
@@ -180,7 +176,7 @@ public sealed partial class TeammateResourceBar : HBoxContainer
         // Only subscribe and display for teammates (never for the local player)
         if (!LocalContext.IsMe(player))
         {
-            Subscribe();
+            Subscribe(player);
         }
 
         RefreshAll();
@@ -302,63 +298,53 @@ public sealed partial class TeammateResourceBar : HBoxContainer
         return count * PotionIconSize + Math.Max(0, count - 1) * PotionSpacing + 8f;
     }
 
-    private void Subscribe()
+    private void Subscribe(Player player)
     {
-        if (_player == null)
-        {
-            return;
-        }
+        _subscribedPlayer = player;
+        player.GoldChanged += OnGoldChanged;
+        player.PotionProcured += OnPotionChanged;
+        player.PotionDiscarded += OnPotionChanged;
+        player.UsedPotionRemoved += OnPotionChanged;
+        player.MaxPotionCountChanged += OnMaxPotionCountChanged;
 
-        _player.GoldChanged += OnGoldChanged;
-        _player.PotionProcured += OnPotionChanged;
-        _player.PotionDiscarded += OnPotionChanged;
-        _player.UsedPotionRemoved += OnPotionChanged;
-        _player.MaxPotionCountChanged += OnMaxPotionCountChanged;
-
-        PlayerSyncPatch.PlayerSynced += OnPlayerSynced;
-
-        if (RunManager.Instance != null)
-        {
-            RunManager.Instance.RoomEntered += OnRoomEntered;
-            _subscribedRoomEntered = true;
-
-            if (RunManager.Instance.RunLobby is { } lobby)
-            {
-                _subscribedLobby = lobby;
-                _subscribedLobby.PlayerRejoined += OnPlayerRejoined;
-            }
-        }
+        RunEventHub.PlayerSynced += OnPlayerSynced;
+        RunEventHub.RoomEntered += OnRoomEntered;
+        RunEventHub.PlayerRejoined += OnPlayerRejoined;
+        CardReminderSettings.SettingsAreaChanged += OnSettingsAreaChanged;
     }
 
     private void Unsubscribe()
     {
-        if (_player != null)
+        if (_subscribedPlayer is not { } player)
         {
-            _player.GoldChanged -= OnGoldChanged;
-            _player.PotionProcured -= OnPotionChanged;
-            _player.PotionDiscarded -= OnPotionChanged;
-            _player.UsedPotionRemoved -= OnPotionChanged;
-            _player.MaxPotionCountChanged -= OnMaxPotionCountChanged;
+            return;
         }
+        _subscribedPlayer = null;
 
-        PlayerSyncPatch.PlayerSynced -= OnPlayerSynced;
+        player.GoldChanged -= OnGoldChanged;
+        player.PotionProcured -= OnPotionChanged;
+        player.PotionDiscarded -= OnPotionChanged;
+        player.UsedPotionRemoved -= OnPotionChanged;
+        player.MaxPotionCountChanged -= OnMaxPotionCountChanged;
 
-        if (_subscribedRoomEntered && RunManager.Instance != null)
+        RunEventHub.PlayerSynced -= OnPlayerSynced;
+        RunEventHub.RoomEntered -= OnRoomEntered;
+        RunEventHub.PlayerRejoined -= OnPlayerRejoined;
+        CardReminderSettings.SettingsAreaChanged -= OnSettingsAreaChanged;
+    }
+
+    private void OnSettingsAreaChanged(CardReminderSettings.SettingsArea area)
+    {
+        if ((area & (CardReminderSettings.SettingsArea.Display | CardReminderSettings.SettingsArea.Scale)) != 0
+            && IsInsideTree())
         {
-            RunManager.Instance.RoomEntered -= OnRoomEntered;
-        }
-        _subscribedRoomEntered = false;
-
-        if (_subscribedLobby != null)
-        {
-            _subscribedLobby.PlayerRejoined -= OnPlayerRejoined;
-            _subscribedLobby = null;
+            RefreshAll(animate: false);
         }
     }
 
-    private void OnPlayerRejoined(RunLobbyPlayer rejoined)
+    private void OnPlayerRejoined(ulong playerId)
     {
-        if (_player != null && rejoined.id == _player.NetId && IsInsideTree())
+        if (_player?.NetId == playerId && IsInsideTree())
         {
             CallDeferred(nameof(RefreshAfterSyncDeferred));
         }

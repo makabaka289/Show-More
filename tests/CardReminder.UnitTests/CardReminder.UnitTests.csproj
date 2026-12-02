@@ -1,0 +1,25 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>net9.0</TargetFramework>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <IsTestProject>true</IsTestProject>
+    <IsPackable>false</IsPackable>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <PackageReference Include="Microsoft.NET.Test.Sdk" Version="17.14.1" />
+    <PackageReference Include="xunit" Version="2.9.3" />
+    <PackageReference Include="xunit.runner.visualstudio" Version="3.1.5" PrivateAssets="all" />
+  </ItemGroup>
+
+  <!-- Compile the same pure sources as the mod without loading the game assemblies. -->
+  <ItemGroup>
+    <Compile Include="../../Scripts/Config/CardReminderConfig.cs" Link="Production/CardReminderConfig.cs" />
+    <Compile Include="../../Scripts/Debuffs/DebuffCategory.cs" Link="Production/DebuffCategory.cs" />
+    <Compile Include="../../Scripts/Debuffs/SynergyCatalog.cs" Link="Production/SynergyCatalog.cs" />
+    <Compile Include="../../Scripts/Debuffs/ReminderRuleLogic.cs" Link="Production/ReminderRuleLogic.cs" />
+    <Compile Include="../../Scripts/Debuffs/ReminderTurnTracker.cs" Link="Production/ReminderTurnTracker.cs" />
+    <Compile Include="../../Scripts/Hud/HudCardScale.cs" Link="Production/HudCardScale.cs" />
+  </ItemGroup>
+</Project>

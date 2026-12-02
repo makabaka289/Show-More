@@ -12,9 +12,9 @@
 .\test-mp.ps1
 ```
 脚本会自动完成：
-1. 编译 Release 并安装到游戏 `mods\CardReminder`（可用 `-SkipBuild` 跳过）
+1. 编译带测试探针的 Release 并安装到游戏 `mods\CardReminder`。使用 `-SkipBuild` 时，需已安装带测试探针的构建。
 2. 本地免 Steam 启动 2 个真实游戏实例（Host + Client，通过本地 ENet `127.0.0.1:33771` 联机，可用 `-Players 3` / `-Players 4` 扩展至 3/4 人）
-3. 自动在选人界面就绪开局，依次执行 `TC-01` ~ `TC-11` 全部实机断言
+3. 自动在选人界面就绪开局，执行 `TC-01` ~ `TC-15` 全部实机断言
 4. 在每个关键节点截取真实游戏画面 PNG，输出结构化报告：
    - `test-artifacts/<timestamp>/report.md`（人类可读摘要）
    - `test-artifacts/<timestamp>/report.json`（机器可读详细测量数据）
@@ -38,15 +38,15 @@
 
 ## 2. 隔离原则（零侵入正常游玩）
 
-- 实机测试探针 [CardReminderTestHarness.cs](Scripts/CardReminderTestHarness.cs) **仅**在启动参数包含 `--cardreminder-test=<输出目录>` 时激活。
-- 玩家正常从 Steam 启动游戏时，探针在 `Entry.Init()` 中仅做一次 CLI 参数检查即直接返回，**不注册任何节点、Hook 或定时器**，零性能开销。
+- 默认构建和 `-Interactive` 手动联机构建都排除 [CardReminderTestHarness.cs](Scripts/Testing/CardReminderTestHarness.cs)。
+- 自动化测试通过 `-IncludeTestHarness` 编译探针。探针只在启动参数包含 `--cardreminder-test=<输出目录>` 时注册。
 - 所有测试产物写入 `test-artifacts/`（已在 `.gitignore` 忽略）。
 
 ---
 
-## 3. 标准回归用例矩阵（TC-01 ~ TC-11）
+## 3. 标准回归用例矩阵（TC-01 ~ TC-16）
 
-每次迭代至少应通过以下 11 项实机用例（新增功能按编号递增 `TC-12+`）：
+每次迭代至少应通过以下 16 项实机用例（新增功能按编号递增 `TC-17+`）：
 
 | 编号 | 测试项 | 触发方式（真实联机） | 自动断言 + 截图验收标准 | 对应问题 |
 | --- | --- | --- | --- | --- |
@@ -61,10 +61,27 @@
 | **TC-09** | 手牌悬停延迟与取消 | 用真实联机手牌槽的鼠标信号模拟短暂和持续悬停 | 默认设置保持小图，提前离开或进入选目标时取消，持续停留放大 3 倍。通过设置滑条改为 0.9 秒后按新延迟触发，并写入全局配置。 | 悬停放大 |
 | **TC-10** | 游戏语言与英文回退 | 通过原生本地化管理器切换简中、繁中、英语及法语 | 设置与提醒词条随语言变化，法语环境使用英文词条、数值格式和游戏减益名称。旧配置载入后默认使用轻提示，延迟默认 0.5 秒。 | 本地化和配置兼容 |
 | **TC-11** | 可选确认及过期机会清理 | 开启首次确认，打出攻击牌后使用原生调试命令给目标施加易伤 | 第一次出牌被可选的确认弹窗暂停，目标获得易伤后对应条目自动消失，再次打牌直接通过。 | 可选确认及提醒生命周期 |
+| **TC-12** | 局内非战斗设置菜单可用性（`RunPause`） | 初始房间中打开局内 `NSettingsScreen` 并进入 `RitsuModSettingsSubmenu` | `ModSettingsHostSurfaceResolver.ResolveCurrent() == RunPause`；`RitsuLibModSettings` 入口可见；ShowMore 设置页可见且非只读；全部 9 项设置词条与交互控件正常渲染并截屏 | 局内设置可用性 |
+| **TC-13** | 局内战斗设置菜单可用性与遮挡守卫（`CombatPause`） | 战斗进行中打开局内 `NSettingsScreen` 并进入 `RitsuModSettingsSubmenu` | `ModSettingsHostSurfaceResolver.ResolveCurrent() == CombatPause`；ShowMore 设置页在战斗中同样可见且可编辑（修复缺失 `CombatPause` 导致设置消失问题）；全部 9 项设置正常渲染；打开期间队友手牌托盘自动隐藏不穿透，关闭后恢复 | 战斗中设置可用性 |
+| **TC-14** | 局内显示设置实时生效与持久化 | 战斗中依次通过已注册绑定修改 `show_gold_potions`、`show_teammate_cards`、`show_own_cards`、`card_scale`、`hover_zoom` 并落盘校验 | 全部 9 项绑定支持默认值重置；金币/药水开关即时显隐并联动托盘位置；自己手牌可独立于队友手牌显示；缩放比例实时改变卡槽尺寸、越界钳制 `18..42` 且写入 `settings.json`；关闭悬停放大后不再触发 3 倍放大 | 显示设置实时生效 |
+| **TC-15** | 局内提醒设置实时生效与持久化 | 战斗中依次通过已注册绑定修改 `trigger_scope`（`none`/`attack`/`skill`/`all`）、`only_playable_debuffs`（队友持有 1 费双效牌 `ENRAPTURE` 并打出 3 费 `ENSEMBLE` 将能量耗尽为 0）并落盘校验 | `none` 模式关闭提醒且立即关闭已显示提示；`attack` 模式跳过防御牌、攻击牌正常提醒；`skill` 模式跳过攻击牌、技能格挡牌正常提醒；`all` 模式全触发；`only_playable_debuffs` 精确控制 0 能量不可打出配合牌的提醒与否，全部持久化到 `settings.json` | 提醒设置实时生效 |
+| **TC-16** | 通用协同提醒与跟踪虚弱联动 | 第 2 场战斗中验证 9 张协同牌图标解析、队友手牌同步 `DEADLY_POISON` / `NEUTRALIZE` / `CONCOCT` / `ONE_FOR_ALL` / `ENRAPTURE`，并动态施加 `TRACKING_POWER` | 普通毒卡不显示中毒图标也不触发提醒；`调制` 使用官方中毒图标；`一心化万` 仅在 0 费非 X 攻击触发；`欣喜若狂` 手牌显示双角标且攻击触发活力/格挡触发拉伸；无跟踪时 `中和` 不显示虚弱角标且不提醒，施加 `TRACKING_POWER` 后立即高亮并激活虚弱提醒；弹窗为纯图标行布局无固定顶部标题 | 通用协同框架 |
 
 ---
 
 ## 4. 新增测试的扩展约定
 
-- **新增 Bug 回归**：在 [CardReminderTestHarness.cs](Scripts/CardReminderTestHarness.cs) 中追加 `TC-XX` 断言步骤，并同步补充上表。
+- **新增 Bug 回归**：在 [CardReminderTestHarness.cs](Scripts/Testing/CardReminderTestHarness.cs) 中追加 `TC-XX` 断言步骤，并同步补充上表。
 - **保留证据**：测试完成后请检查 `test-artifacts/<timestamp>/screenshots/` 关键截图确认视觉细节（尤其是药水边缘、竖直 Debuff 图标清晰度、金币位置与弹窗样式）。
+
+---
+
+## 5. 纯逻辑单元测试运行方式（dotnet test）
+
+安装 .NET 9 SDK 后，在仓库根目录运行以下命令。
+
+```powershell
+dotnet test tests/CardReminder.UnitTests/CardReminder.UnitTests.csproj
+```
+
+首次运行会还原 NuGet 依赖。测试工程直接编译 Mod 的纯逻辑源码，无需安装或启动游戏和 Godot。用例覆盖旧配置与数值规范化、回合去重、提醒判定、多人 HUD 的纵向缩放预算。实机 UI 和联机同步继续用第 1 节的回归脚本验证。

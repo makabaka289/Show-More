@@ -1,0 +1,93 @@
+using System.Text.Json;
+using CardReminder.Scripts;
+using Xunit;
+
+namespace CardReminder.UnitTests;
+
+public sealed class CardReminderConfigTests
+{
+    [Fact]
+    public void LegacyInterceptSettingLeavesFirstPlayPauseOff()
+    {
+        CardReminderConfig? config = JsonSerializer.Deserialize<CardReminderConfig>(
+            """{"InterceptFirstPlayOnReminder":true}""");
+
+        Assert.NotNull(config);
+        Assert.Equal(CardReminderConfig.CurrentSchemaVersion, config.SchemaVersion);
+        Assert.False(config.PauseFirstPlayOnReminder);
+        Assert.Equal(0.5, config.HoverZoomDelaySeconds);
+        Assert.Equal("all", CardReminderConfig.ResolveEffectiveTriggerScope(config));
+    }
+
+    [Fact]
+    public void V1DisabledReminderMigratesToNoneTriggerScope()
+    {
+        CardReminderConfig? config = JsonSerializer.Deserialize<CardReminderConfig>(
+            """{"SchemaVersion":1,"EnablePlayCardReminder":false,"ReminderTriggerScope":"all"}""");
+
+        Assert.NotNull(config);
+        Assert.Equal("none", CardReminderConfig.ResolveEffectiveTriggerScope(config));
+    }
+
+    [Fact]
+    public void ApplyTriggerScopeSynchronizesLegacyEnableFlagAndSchemaVersion()
+    {
+        var config = new CardReminderConfig { SchemaVersion = 1 };
+
+        CardReminderConfig.ApplyTriggerScope(config, "none");
+        Assert.Equal("none", config.ReminderTriggerScope);
+        Assert.False(config.EnablePlayCardReminder);
+        Assert.Equal(CardReminderConfig.CurrentSchemaVersion, config.SchemaVersion);
+
+        CardReminderConfig.ApplyTriggerScope(config, "skill");
+        Assert.Equal("skill", config.ReminderTriggerScope);
+        Assert.True(config.EnablePlayCardReminder);
+    }
+
+    [Fact]
+    public void CurrentJsonCanOptInToFirstPlayPause()
+    {
+        CardReminderConfig? config = JsonSerializer.Deserialize<CardReminderConfig>(
+            """{"SchemaVersion":2,"PauseFirstPlayOnReminder":true,"HoverZoomDelaySeconds":1.3,"ReminderTriggerScope":"skill"}""");
+
+        Assert.NotNull(config);
+        Assert.True(config.PauseFirstPlayOnReminder);
+        Assert.Equal(1.3, config.HoverZoomDelaySeconds);
+        Assert.Equal("skill", CardReminderConfig.ResolveEffectiveTriggerScope(config));
+    }
+
+    [Theory]
+    [InlineData(-1, 18)]
+    [InlineData(18, 18)]
+    [InlineData(26, 26)]
+    [InlineData(42, 42)]
+    [InlineData(100, 42)]
+    public void CardScaleStaysWithinSliderRange(int input, int expected)
+        => Assert.Equal(expected, CardReminderConfig.NormalizeCardScalePercent(input));
+
+    [Theory]
+    [InlineData(-0.1, 0.0)]
+    [InlineData(0.0, 0.0)]
+    [InlineData(0.9, 0.9)]
+    [InlineData(2.0, 2.0)]
+    [InlineData(4.0, 2.0)]
+    [InlineData(double.NaN, 0.5)]
+    [InlineData(double.PositiveInfinity, 0.5)]
+    [InlineData(double.NegativeInfinity, 0.5)]
+    public void HoverDelayClampsFiniteValuesAndDefaultsNonFiniteValues(double input, double expected)
+        => Assert.Equal(expected, CardReminderConfig.NormalizeHoverDelay(input));
+
+    [Theory]
+    [InlineData("attack", "attack")]
+    [InlineData(" ATTACK ", "attack")]
+    [InlineData("skill", "skill")]
+    [InlineData(" Skill ", "skill")]
+    [InlineData("none", "none")]
+    [InlineData("off", "none")]
+    [InlineData("all", "all")]
+    [InlineData("unknown", "all")]
+    [InlineData("", "all")]
+    [InlineData(null, "all")]
+    public void TriggerScopeUsesCanonicalValues(string? input, string expected)
+        => Assert.Equal(expected, CardReminderConfig.NormalizeTriggerScope(input));
+}

@@ -372,7 +372,7 @@ public sealed partial class TeammateCardSlot : Control
 
     private void ApplyCardHighlightAndState(CardModel card)
     {
-        _debuffAnalysis = DebuffAnalyzer.AnalyzeCard(card);
+        _debuffAnalysis = CardDebuffInspector.AnalyzeCard(card);
         _isPlayable = EvaluatePlayableByOwner(card);
 
         bool hasEnemyDebuff = _debuffAnalysis.HasEnemyDebuff && _debuffAnalysis.PrimaryHighlightColor.HasValue;
@@ -581,7 +581,7 @@ public sealed partial class TeammateCardSlot : Control
                 return false;
             }
 
-            if (DebuffAnalyzer.IsPlayerDisconnected(card.Owner))
+            if (MultiplayerPlayerInfo.IsPlayerDisconnected(card.Owner))
             {
                 return false;
             }
@@ -635,7 +635,7 @@ public sealed partial class TeammateCardSlot : Control
         panel.AddThemeStyleboxOverride("panel", style);
 
         // Always render an icon badge — never fall back to Chinese/text labels on cards.
-        Texture2D? iconTexture = debuff.Icon ?? DebuffAnalyzer.ResolveMissingDebuffIcon();
+        Texture2D? iconTexture = debuff.Icon ?? DebuffVisualCatalog.ResolveMissingDebuffIcon();
         if (iconTexture != null)
         {
             var iconRect = new TextureRect

@@ -2,7 +2,7 @@
   <PropertyGroup>
     <TargetFramework>net9.0</TargetFramework>
     <AssemblyName>CardReminder</AssemblyName>
-    <Version>0.1.2</Version>
+    <Version>0.2.0</Version>
     <RootNamespace>CardReminder</RootNamespace>
     <LangVersion>13.0</LangVersion>
     <Nullable>enable</Nullable>
@@ -12,10 +12,15 @@
     <GenerateDocumentationFile>false</GenerateDocumentationFile>
     <Deterministic>true</Deterministic>
     <PathMap>$(MSBuildProjectDirectory)=.</PathMap>
+    <IncludeTestHarness Condition="'$(IncludeTestHarness)' == ''">false</IncludeTestHarness>
   </PropertyGroup>
 
   <Import Project="ShowMore.Local.props" Condition="Exists('ShowMore.Local.props')" />
   <Import Project="CardReminder.Local.props" Condition="Exists('CardReminder.Local.props')" />
+
+  <PropertyGroup Condition="'$(IncludeTestHarness)' == 'true'">
+    <DefineConstants>$(DefineConstants);CARDREMINDER_TEST</DefineConstants>
+  </PropertyGroup>
 
   <PropertyGroup>
     <Sts2GameDir Condition="'$(Sts2GameDir)' == ''">$(STS2_GAME_DIR)</Sts2GameDir>
@@ -34,6 +39,11 @@
   <ItemGroup>
     <Compile Remove="bin/**/*.cs" />
     <Compile Remove="obj/**/*.cs" />
+    <Compile Remove="tests/**" />
+  </ItemGroup>
+
+  <ItemGroup Condition="'$(IncludeTestHarness)' != 'true'">
+    <Compile Remove="Scripts/Testing/CardReminderTestHarness.cs" />
   </ItemGroup>
 
   <ItemGroup>

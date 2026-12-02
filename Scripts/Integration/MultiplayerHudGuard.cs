@@ -20,7 +20,7 @@ internal static class MultiplayerHudGuard
     /// </summary>
     public static bool IsScreenObscuringHud(bool includeReminder = true)
     {
-        if (includeReminder && PlayCardDebuffReminder.IsBlocking)
+        if (includeReminder && ReminderCoordinator.Instance.IsBlocking)
         {
             return true;
         }

@@ -5,7 +5,8 @@
     [string]$RitsuLibReferenceTarget = "0.113.0",
     [string]$Dotnet = "",
     [switch]$Install,
-    [switch]$Package
+    [switch]$Package,
+    [switch]$IncludeTestHarness
 )
 
 $ErrorActionPreference = "Stop"
@@ -53,11 +54,17 @@ Write-Host "game dir     : $Sts2GameDir"
 Write-Host "RitsuLib     : $RitsuLibRoot (compat $RitsuLibReferenceTarget)"
 Write-Host "configuration: $Configuration"
 
-& $Dotnet build $proj `
-    -c $Configuration `
-    "-p:Sts2GameDir=$Sts2GameDir" `
-    "-p:RitsuLibRoot=$RitsuLibRoot" `
+$buildArgs = @(
+    "-c", $Configuration
+    "-p:Sts2GameDir=$Sts2GameDir"
+    "-p:RitsuLibRoot=$RitsuLibRoot"
     "-p:RitsuLibReferenceTarget=$RitsuLibReferenceTarget"
+)
+if ($IncludeTestHarness) {
+    $buildArgs += "-p:IncludeTestHarness=true"
+}
+
+& $Dotnet build $proj @buildArgs
 
 if ($LASTEXITCODE -ne 0) { throw "构建失败，退出码 $LASTEXITCODE" }
 

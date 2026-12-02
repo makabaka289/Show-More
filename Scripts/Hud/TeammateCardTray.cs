@@ -380,6 +380,17 @@ public sealed partial class TeammateCardTray : Control
     {
         _trayFadeTween?.Kill();
 
+        if (_isObscured)
+        {
+            ClearSlotsImmediate();
+            Visible = false;
+            if (clearHeight)
+            {
+                SetTrayHeight(0f);
+            }
+            return;
+        }
+
         if (!Visible && _activeSlots.Count == 0)
         {
             if (clearHeight)

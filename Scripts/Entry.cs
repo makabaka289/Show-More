@@ -1,8 +1,7 @@
-using System;
 using System.Reflection;
-using MegaCrit.Sts2.Core.Combat;
 using MegaCrit.Sts2.Core.Logging;
 using MegaCrit.Sts2.Core.Modding;
+using MegaCrit.Sts2.Core.Nodes;
 using MegaCrit.Sts2.Core.Nodes.Multiplayer;
 using STS2RitsuLib;
 using STS2RitsuLib.Patching.Core;
@@ -24,21 +23,30 @@ public static class Entry
 
         CardReminderSettings.Register();
 
-        ModNodeAttachmentRegistry.For(ModId)
-            .RegisterReadyChild<NMultiplayerPlayerState, TeammatePlayerStateAttachment>(
-                TeammatePlayerStateAttachment.AttachmentId,
-                static _ => new TeammatePlayerStateAttachment(),
-                static (parent, attachment) => attachment.Bind(parent),
-                new NodeAttachmentOptions
-                {
-                    Name = TeammatePlayerStateAttachment.AttachmentNodeName,
-                    Order = 20,
-                    DuplicatePolicy = NodeAttachmentDuplicatePolicy.ReuseExistingByName,
-                    SetupTiming = NodeAttachmentSetupTiming.AfterAdd
-                });
+        var attachments = ModNodeAttachmentRegistry.For(ModId);
+        attachments.RegisterReadyChild<NRun, RunEventHub>(
+            "run_event_hub",
+            static _ => new RunEventHub(),
+            new NodeAttachmentOptions
+            {
+                Name = "CardReminderRunEventHub",
+                DuplicatePolicy = NodeAttachmentDuplicatePolicy.ReuseExistingByName
+            });
+
+        attachments.RegisterReadyChild<NMultiplayerPlayerState, TeammatePlayerStateAttachment>(
+            TeammatePlayerStateAttachment.AttachmentId,
+            static _ => new TeammatePlayerStateAttachment(),
+            static (parent, attachment) => attachment.Bind(parent),
+            new NodeAttachmentOptions
+            {
+                Name = TeammatePlayerStateAttachment.AttachmentNodeName,
+                Order = 20,
+                DuplicatePolicy = NodeAttachmentDuplicatePolicy.ReuseExistingByName,
+                SetupTiming = NodeAttachmentSetupTiming.AfterAdd
+            });
 
         var patcher = RitsuLibFramework.CreatePatcher(ModId, "core-patches");
-        patcher.RegisterPatch<CardPlayReminderPatch>();
+        patcher.RegisterPatch<CardPlayPatch>();
         patcher.RegisterPatch<PlayerStateHitboxPatch>();
         patcher.RegisterPatch<SuppressVanillaPotionObtainedAnimPatch>();
         patcher.RegisterPatch<PlayerSyncPatch>();
@@ -47,18 +55,9 @@ public static class Entry
             Logger.Warn("Some non-critical patches failed to apply.");
         }
 
-        RitsuLibFramework.SubscribeLifecycle<CombatStartingEvent>(static _ => ReminderTurnState.Reset());
-        RitsuLibFramework.SubscribeLifecycle<CombatEndedEvent>(static _ => ReminderTurnState.Reset());
-        RitsuLibFramework.SubscribeLifecycle<RunEndedEvent>(static _ => ReminderTurnState.Reset());
-        RitsuLibFramework.SubscribeLifecycle<SideTurnStartedEvent>(static evt =>
-        {
-            if (evt.Side == CombatSide.Player)
-            {
-                ReminderTurnState.Reset();
-            }
-        });
-
+#if CARDREMINDER_TEST
         CardReminderTestHarness.RegisterIfEnabled();
+#endif
 
         Logger.Info("CardReminder initialized with RitsuLib.");
     }
