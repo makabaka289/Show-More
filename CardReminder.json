@@ -3,12 +3,12 @@
   "name": "ShowMore",
   "author": "ShowMore",
   "description": "Displays teammate hands, gold, and potions, highlights synergy and debuff cards, and provides optional combat reminders.",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "min_game_version": "0.113.1",
   "has_pck": false,
   "has_dll": true,
   "affects_gameplay": false,
   "dependencies": [
-    { "id": "STS2-RitsuLib", "min_version": "0.6.15" }
+    { "id": "STS2-RitsuLib", "min_version": "0.6.19" }
   ]
 }

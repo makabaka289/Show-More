@@ -12,6 +12,7 @@ using MegaCrit.Sts2.Core.Context;
 using MegaCrit.Sts2.Core.DevConsole;
 using MegaCrit.Sts2.Core.Entities.Cards;
 using MegaCrit.Sts2.Core.Entities.Creatures;
+using MegaCrit.Sts2.Core.Entities.Multiplayer;
 using MegaCrit.Sts2.Core.Entities.Players;
 using MegaCrit.Sts2.Core.GameActions;
 using MegaCrit.Sts2.Core.Helpers;
@@ -21,6 +22,7 @@ using MegaCrit.Sts2.Core.Models.Powers;
 using MegaCrit.Sts2.Core.Multiplayer.Game.Lobby;
 using MegaCrit.Sts2.Core.Nodes;
 using MegaCrit.Sts2.Core.Nodes.Combat;
+using MegaCrit.Sts2.Core.Nodes.Ftue;
 using MegaCrit.Sts2.Core.Nodes.Debug;
 using MegaCrit.Sts2.Core.Nodes.GodotExtensions;
 using MegaCrit.Sts2.Core.Nodes.Multiplayer;
@@ -30,6 +32,7 @@ using MegaCrit.Sts2.Core.Nodes.Screens.CharacterSelect;
 using MegaCrit.Sts2.Core.Nodes.Screens.MainMenu;
 using MegaCrit.Sts2.Core.Nodes.Screens.Map;
 using MegaCrit.Sts2.Core.Nodes.Screens.Settings;
+using MegaCrit.Sts2.Core.Rooms;
 using MegaCrit.Sts2.Core.Runs;
 using STS2RitsuLib.Data;
 using STS2RitsuLib.Scaffolding.Godot.NodeAttachments;
@@ -216,9 +219,28 @@ public sealed partial class CardReminderTestHarness : Node
 
     private async Task RunHostSuiteAsync()
     {
+        var restoreSettings = new Stack<Action>();
+        void UseDefault<T>(IModSettingsValueBinding<T> binding)
+        {
+            T original = binding.Read();
+            restoreSettings.Push(() => binding.Write(original));
+            binding.Write(((IDefaultModSettingsValueBinding<T>)binding).CreateDefaultValue());
+        }
+
         try
         {
-            Entry.Logger.Info("[TestHarness] Starting automated 2P regression suite (TC-01 ~ TC-15)...");
+            Entry.Logger.Info($"[TestHarness] Starting automated {_expectedPlayers}P regression suite (TC-01 ~ TC-17)...");
+            // Establish the documented baseline in memory. Persistence checks restore the file separately.
+            UseDefault(GetToggleBinding("show_gold_potions"));
+            UseDefault(GetToggleBinding("show_teammate_cards"));
+            UseDefault(GetToggleBinding("show_own_cards"));
+            UseDefault(GetIntSliderBinding("card_scale"));
+            UseDefault(GetToggleBinding("hover_zoom"));
+            UseDefault(GetHoverDelaySlider().Binding);
+            UseDefault(GetToggleBinding("intercept_first_play"));
+            UseDefault(GetToggleBinding("only_playable_debuffs"));
+            UseDefault(GetChoiceBinding("trigger_scope"));
+
             _currentPhase = "initial_room";
             await DelaySeconds(1.2);
             await CaptureScreenshotAsync("01_initial_room.png");
@@ -257,7 +279,7 @@ public sealed partial class CardReminderTestHarness : Node
             // TC-06 part B: Transition to Monster Combat Room
             _currentPhase = "enter_combat_1";
             ExecuteLocalConsole("room MONSTER");
-            bool inCombat = await WaitUntilAsync(() => CombatManager.Instance.IsInProgress && (GetTeammatePlayer()?.PlayerCombatState?.Hand.Cards.Count ?? 0) > 0, timeoutSec: 12.0);
+            bool inCombat = await WaitUntilAsync(() => IsPlayPhase() && (GetTeammatePlayer()?.PlayerCombatState?.Hand.Cards.Count ?? 0) > 0, timeoutSec: 12.0);
             await DelaySeconds(1.2);
 
             if (!inCombat)
@@ -276,6 +298,9 @@ public sealed partial class CardReminderTestHarness : Node
             }
             else
             {
+                await SendClientCommandAsync("WAIT_PLAY_PHASE", timeoutSec: 12);
+                CloseCombatTutorial();
+
                 // Gold change in combat to verify zero horizontal shift during gold animation
                 _currentPhase = "combat_gold_change";
                 await SendClientCommandAsync("CMD:gold 123");
@@ -357,12 +382,18 @@ public sealed partial class CardReminderTestHarness : Node
             if (CombatManager.Instance.IsInProgress)
             {
                 ExecuteLocalConsole("win");
-                await WaitUntilAsync(() => !CombatManager.Instance.IsInProgress, timeoutSec: 8.0);
+                // Leaving too early skips reward ID allocation on slower peers, desyncing the next fight.
+                await WaitForAllPlayersAsync("WAIT_REWARDS", IsRewardScreenReady);
                 await DelaySeconds(0.8);
             }
 
             _currentPhase = "enter_shop";
             ExecuteLocalConsole("room SHOP");
+            if (!await WaitUntilAsync(() => RunManager.Instance.DebugOnlyGetState()?.CurrentRoom is MerchantRoom
+                && !RunManager.Instance.ActionExecutor.IsRunning, timeoutSec: 12))
+            {
+                throw new TimeoutException("Merchant room did not finish loading.");
+            }
             await DelaySeconds(1.4);
             await CaptureScreenshotAsync("05_after_room_transition_shop.png");
 
@@ -375,13 +406,17 @@ public sealed partial class CardReminderTestHarness : Node
 
             _currentPhase = "enter_combat_2";
             ExecuteLocalConsole("room MONSTER");
-            await WaitUntilAsync(() => CombatManager.Instance.IsInProgress, timeoutSec: 10.0);
+            await WaitForAllPlayersAsync("WAIT_PLAY_PHASE", IsPlayPhase);
+            CloseCombatTutorial();
             await DelaySeconds(1.2);
             await CaptureScreenshotAsync("06_combat_after_shop.png");
 
             // TC-16: Universal synergy cards, non-Concoct poison exclusion, and Tracking-gated Weak in fresh 2nd combat
             _currentPhase = "synergy_and_tracking";
             await RunTc16SynergyAndTrackingCheckAsync();
+
+            _currentPhase = "card_changes_115";
+            await RunTc17CardChangesAsync();
 
             // TC-06: Evaluate gold icon X drift across all scenes & transitions
             RunTc06GoldDriftCheck();
@@ -393,6 +428,10 @@ public sealed partial class CardReminderTestHarness : Node
         }
         finally
         {
+            foreach (Action restore in restoreSettings)
+            {
+                restore();
+            }
             await FinishAndExitAsync();
         }
     }
@@ -1125,7 +1164,7 @@ public sealed partial class CardReminderTestHarness : Node
         try
         {
             // Ensure local player has Attack + Skill(Block) cards and energy, and teammate holds 1-cost ENRAPTURE
-            // (provides both Vigor for Attacks and Stretch for Block Skills in 1 hand slot, leaving room for 3-cost ENSEMBLE within the 10-card limit).
+            // (provides both Vigor and Stretch in one slot, leaving room for a 3-cost card).
             ExecuteLocalConsole("energy 8");
             ExecuteLocalConsole("card STRIKE_IRONCLAD");
             ExecuteLocalConsole("card STRIKE_IRONCLAD");
@@ -1210,17 +1249,21 @@ public sealed partial class CardReminderTestHarness : Node
             bool skillTriggeredInAllMode = defend3Played && ReminderCoordinator.Instance.IsShowing;
             ReminderCoordinator.Instance.DismissActive();
 
-            // 5. only_playable_debuffs: spend all 3 of teammate's energy via 3-cost Self skill ENSEMBLE so 1-cost ENRAPTURE becomes unplayable
-            await SendClientCommandAsync("CMD:card ENSEMBLE");
-            await WaitUntilAsync(
-                () => GetTeammatePlayer()?.PlayerCombatState?.Hand.Cards.Any(
-                    c => string.Equals(c.Id.Entry, "ENSEMBLE", StringComparison.OrdinalIgnoreCase)) == true,
-                timeoutSec: 4.0);
-            await DelaySeconds(0.25);
-            await SendClientCommandAsync("PLAY_SELF:ENSEMBLE");
+            // Ensemble makes other players' next cards free, including other clients' energy sinks.
+            string spendCard = _expectedPlayers == 2 ? "ENSEMBLE" : "DEMON_FORM";
+            Player[] remotes = combat.Players.Where(p => p != localPlayer).ToArray();
+            await SendClientCommandAsync($"CMD:card {spendCard}");
+            if (!await WaitUntilAsync(() => remotes.Length == _expectedPlayers - 1
+                && remotes.All(p => p.PlayerCombatState?.Hand.Cards.Any(c => c.Id.Entry == spendCard) == true), timeoutSec: 6))
+            {
+                RecordResult("TC-15", "局内提醒设置实时生效与持久化", false, $"Missing {spendCard} on a client.");
+                return;
+            }
+            await SendClientCommandAsync($"PLAY_SELF:{spendCard}");
             bool drainedToZero = await WaitUntilAsync(
-                () => (GetTeammatePlayer()?.PlayerCombatState?.Energy ?? 1) == 0,
-                timeoutSec: 4.0);
+                () => remotes.All(p => p.PlayerCombatState is { Energy: 0 } state
+                    && state.Hand.Cards.Any(c => c.Id.Entry == "ENRAPTURE" && !c.CanPlay())),
+                timeoutSec: 6);
             await DelaySeconds(0.25);
 
             ExecuteLocalConsole("card DEFEND_IRONCLAD");
@@ -1439,6 +1482,40 @@ public sealed partial class CardReminderTestHarness : Node
             $"allNine={allNineResolve}, concoctPoisonIcon={concoctUsesPoisonIcon}, enrapture2={enraptureHasTwoEffects}/{enraptureHasTwoBadgesOnCard}, regularPoisonOff=({regularPoisonHiddenOnCard},{noRegularPoisonReminder}), concoct=({concoctHasBadgeOnCard},{concoctRemindsOnAttack}), oneForAll=({oneForAllHasBadgeOnCard},{oneForAllZeroCostOnly}), enraptureSplit={enraptureSplit}, weakTracking=({weakHiddenBeforeTracking},{weakSuppressedBeforeTracking}->{weakActiveAfterTracking})");
     }
 
+    private async Task RunTc17CardChangesAsync()
+    {
+        Player? local = LocalContext.GetMe(RunManager.Instance?.DebugOnlyGetState());
+        ICombatState? combat = local?.Creature.CombatState;
+        Creature? enemy = combat?.HittableEnemies.FirstOrDefault(e => e.IsAlive);
+        if (local?.PlayerCombatState == null || combat == null || enemy == null)
+        {
+            RecordResult("TC-17", "0.115 卡牌类型与费用联动", false, "Missing combat or target.");
+            return;
+        }
+
+        CardModel? FindCard(string entry) => local.PlayerCombatState.Hand.Cards.FirstOrDefault(c => c.Id.Entry == entry);
+        ExecuteLocalConsole("card FEAR");
+        ExecuteLocalConsole("card DEATH_MARCH");
+        await WaitUntilAsync(() => FindCard("FEAR") != null && FindCard("DEATH_MARCH") != null, timeoutSec: 3);
+
+        ReminderRuleEngine engine = ReminderRuleEngine.Default;
+        PlayedCardFacts? fear = CardDebuffInspector.BuildPlayedCardFacts(FindCard("FEAR"));
+        bool fearIsSkill = fear is { IsSkill: true, IsAttack: false, TargetsSingleEnemy: true }
+            && engine.AllowsTrigger(fear, ReminderTriggerScope.Skill)
+            && !engine.AllowsTrigger(fear, ReminderTriggerScope.Attack);
+        bool appliesVulnerable = fear?.AppliedPowerIds?.Contains(SynergyCatalog.VulnerablePowerId) == true;
+
+        CardModel? march = FindCard("DEATH_MARCH");
+        bool zeroCostAttack = CardDebuffInspector.BuildPlayedCardFacts(march)
+            is { IsAttack: true, CostsX: false, ResolvedEnergyCost: 0 };
+        bool oneForAll = zeroCostAttack && engine
+            .CollectTeammateDebuffs(combat, local, enemy, onlyPlayable: true, march, ReminderTriggerScope.Attack)
+            .Any(summary => summary.Debuffs.Any(d => d.PowerId == SynergyCatalog.OneForAllPowerId));
+        RecordResult("TC-17", "0.115 卡牌类型与费用联动",
+            fearIsSkill && appliesVulnerable && zeroCostAttack && oneForAll,
+            $"fearSkill={fearIsSkill}, vulnerable={appliesVulnerable}, zeroCostAttack={zeroCostAttack}, oneForAll={oneForAll}");
+    }
+
     private static string GetGlobalSettingsFilePath() => ProjectSettings.GlobalizePath(
         ProfileManager.Instance.GetFilePath("settings.json", SaveScope.Global, Entry.ModId));
 
@@ -1582,6 +1659,27 @@ public sealed partial class CardReminderTestHarness : Node
             goldIcon.GlobalPosition.X));
     }
 
+    private static bool IsPlayPhase() => CombatManager.Instance.IsInProgress
+        && RunManager.Instance.ActionQueueSynchronizer.CombatState == ActionSynchronizerCombatState.PlayPhase;
+
+    private static void CloseCombatTutorial()
+    {
+        // Fresh test clients otherwise carry this modal into the next combat. Leave FTUE progress intact.
+        FindNodeOfType<NCombatRulesFtue>(NGame.Instance!)?.Call(NFtue.MethodName.CloseFtue);
+    }
+
+    private static bool IsRewardScreenReady() => !CombatManager.Instance.IsInProgress
+        && NGame.Instance is { } game && FindNodeOfType<NRewardsScreen>(game)?.IsVisibleInTree() == true;
+
+    private async Task WaitForAllPlayersAsync(string command, Func<bool> ready)
+    {
+        if (!await WaitUntilAsync(ready, timeoutSec: 12))
+        {
+            throw new TimeoutException($"Host did not reach {command}.");
+        }
+        await SendClientCommandAsync(command, timeoutSec: 12);
+    }
+
     private void PollClientIpcCommands()
     {
         if (File.Exists(Path.Combine(_ipcDir, "DONE.txt")))
@@ -1600,6 +1698,19 @@ public sealed partial class CardReminderTestHarness : Node
         }
 
         string raw = File.ReadAllText(cmdPath, Encoding.UTF8).Trim();
+        if (raw is "WAIT_PLAY_PHASE" or "WAIT_REWARDS")
+        {
+            if (raw == "WAIT_PLAY_PHASE" ? IsPlayPhase() : IsRewardScreenReady())
+            {
+                if (raw == "WAIT_PLAY_PHASE")
+                {
+                    CloseCombatTutorial();
+                }
+                WriteIpcMessage(ClientAckPath(nextSeq, netService.NetId), raw);
+                _lastProcessedClientCmd = nextSeq;
+            }
+            return;
+        }
         if (raw.StartsWith("PLAY_SELF:", StringComparison.Ordinal))
         {
             string cardEntry = raw["PLAY_SELF:".Length..].Trim();

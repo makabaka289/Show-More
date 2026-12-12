@@ -14,7 +14,7 @@
 脚本会自动完成：
 1. 编译带测试探针的 Release 并安装到游戏 `mods\CardReminder`。使用 `-SkipBuild` 时，需已安装带测试探针的构建。
 2. 本地免 Steam 启动 2 个真实游戏实例（Host + Client，通过本地 ENet `127.0.0.1:33771` 联机，可用 `-Players 3` / `-Players 4` 扩展至 3/4 人）
-3. 自动在选人界面就绪开局，执行 `TC-01` ~ `TC-15` 全部实机断言
+3. 自动在选人界面就绪开局，执行 `TC-01` ~ `TC-17` 全部实机断言
 4. 在每个关键节点截取真实游戏画面 PNG，输出结构化报告：
    - `test-artifacts/<timestamp>/report.md`（人类可读摘要）
    - `test-artifacts/<timestamp>/report.json`（机器可读详细测量数据）
@@ -40,13 +40,16 @@
 
 - 默认构建和 `-Interactive` 手动联机构建都排除 [CardReminderTestHarness.cs](Scripts/Testing/CardReminderTestHarness.cs)。
 - 自动化测试通过 `-IncludeTestHarness` 编译探针。探针只在启动参数包含 `--cardreminder-test=<输出目录>` 时注册。
+- 主机探针在内存中应用设置绑定的默认值，避免自定义缩放和首次确认干扰断言。各持久化用例结束时还原原文件，套件结束时恢复原绑定值。
 - 所有测试产物写入 `test-artifacts/`（已在 `.gitignore` 忽略）。
 
 ---
 
-## 3. 标准回归用例矩阵（TC-01 ~ TC-16）
+## 3. 标准回归用例矩阵（TC-01 ~ TC-17）
 
-每次迭代至少应通过以下 16 项实机用例（新增功能按编号递增 `TC-17+`）：
+两场战斗均等待所有实例进入出牌阶段，并关闭测试账号的战斗教程弹窗，保留教程进度。首场战斗结束后，探针等待所有实例打开战后奖励界面再切换到商店，以免较慢的客户端跳过奖励编号分配。
+
+游戏 v0.115.0 和 RitsuLib 0.6.19 的回归基线包含以下 17 项实机用例（新增功能按编号递增 `TC-18+`）：
 
 | 编号 | 测试项 | 触发方式（真实联机） | 自动断言 + 截图验收标准 | 对应问题 |
 | --- | --- | --- | --- | --- |
@@ -64,8 +67,9 @@
 | **TC-12** | 局内非战斗设置菜单可用性（`RunPause`） | 初始房间中打开局内 `NSettingsScreen` 并进入 `RitsuModSettingsSubmenu` | `ModSettingsHostSurfaceResolver.ResolveCurrent() == RunPause`；`RitsuLibModSettings` 入口可见；ShowMore 设置页可见且非只读；全部 9 项设置词条与交互控件正常渲染并截屏 | 局内设置可用性 |
 | **TC-13** | 局内战斗设置菜单可用性与遮挡守卫（`CombatPause`） | 战斗进行中打开局内 `NSettingsScreen` 并进入 `RitsuModSettingsSubmenu` | `ModSettingsHostSurfaceResolver.ResolveCurrent() == CombatPause`；ShowMore 设置页在战斗中同样可见且可编辑（修复缺失 `CombatPause` 导致设置消失问题）；全部 9 项设置正常渲染；打开期间队友手牌托盘自动隐藏不穿透，关闭后恢复 | 战斗中设置可用性 |
 | **TC-14** | 局内显示设置实时生效与持久化 | 战斗中依次通过已注册绑定修改 `show_gold_potions`、`show_teammate_cards`、`show_own_cards`、`card_scale`、`hover_zoom` 并落盘校验 | 全部 9 项绑定支持默认值重置；金币/药水开关即时显隐并联动托盘位置；自己手牌可独立于队友手牌显示；缩放比例实时改变卡槽尺寸、越界钳制 `18..42` 且写入 `settings.json`；关闭悬停放大后不再触发 3 倍放大 | 显示设置实时生效 |
-| **TC-15** | 局内提醒设置实时生效与持久化 | 战斗中依次通过已注册绑定修改 `trigger_scope`（`none`/`attack`/`skill`/`all`）、`only_playable_debuffs`（队友持有 1 费双效牌 `ENRAPTURE` 并打出 3 费 `ENSEMBLE` 将能量耗尽为 0）并落盘校验 | `none` 模式关闭提醒且立即关闭已显示提示；`attack` 模式跳过防御牌、攻击牌正常提醒；`skill` 模式跳过攻击牌、技能格挡牌正常提醒；`all` 模式全触发；`only_playable_debuffs` 精确控制 0 能量不可打出配合牌的提醒与否，全部持久化到 `settings.json` | 提醒设置实时生效 |
-| **TC-16** | 通用协同提醒与跟踪虚弱联动 | 第 2 场战斗中验证 9 张协同牌图标解析、队友手牌同步 `DEADLY_POISON` / `NEUTRALIZE` / `CONCOCT` / `ONE_FOR_ALL` / `ENRAPTURE`，并动态施加 `TRACKING_POWER` | 普通毒卡不显示中毒图标也不触发提醒；`调制` 使用官方中毒图标；`一心化万` 仅在 0 费非 X 攻击触发；`欣喜若狂` 手牌显示双角标且攻击触发活力/格挡触发拉伸；无跟踪时 `中和` 不显示虚弱角标且不提醒，施加 `TRACKING_POWER` 后立即高亮并激活虚弱提醒；弹窗为纯图标行布局无固定顶部标题 | 通用协同框架 |
+| **TC-15** | 局内提醒设置实时生效与持久化 | 战斗中依次通过已注册绑定修改 `trigger_scope`（`none`/`attack`/`skill`/`all`）、`only_playable_debuffs`（队友持有 1 费双效牌 `ENRAPTURE` 并打出 3 费牌将能量耗尽为 0，双人用 `ENSEMBLE`，三至四人用 `DEMON_FORM` 避免互相减费）并落盘校验 | `none` 模式关闭提醒且立即关闭已显示提示；`attack` 模式跳过防御牌、攻击牌正常提醒；`skill` 模式跳过攻击牌、技能格挡牌正常提醒；`all` 模式全触发；`only_playable_debuffs` 在所有队友均为 0 能量且无法打出 `ENRAPTURE` 时精确控制提醒与否，全部持久化到 `settings.json` | 提醒设置实时生效 |
+| **TC-16** | 通用协同提醒与跟踪虚弱联动 | 第 2 场战斗等待所有客户端进入出牌阶段后，验证 9 张协同牌图标解析、队友手牌同步 `DEADLY_POISON` / `NEUTRALIZE` / `CONCOCT` / `ONE_FOR_ALL` / `ENRAPTURE`，并动态施加 `TRACKING_POWER` | 普通毒卡不显示中毒图标也不触发提醒；`调制` 使用官方中毒图标；`一心化万` 仅在 0 费非 X 攻击触发；`欣喜若狂` 手牌显示双角标且攻击触发活力/格挡触发拉伸；无跟踪时 `中和` 不显示虚弱角标且不提醒，施加 `TRACKING_POWER` 后立即高亮并激活虚弱提醒；弹窗为纯图标行布局无固定顶部标题 | 通用协同框架 |
+| **TC-17** | v0.115.0 卡牌类型与费用联动 | 第二场战斗中向主机手牌加入 `FEAR` 和 `DEATH_MARCH`，队友持有 `ONE_FOR_ALL` | `FEAR` 识别为单体易伤技能，只通过技能范围筛选。`DEATH_MARCH` 识别为 0 费非 X 攻击，能触发队友「一心化万」提醒。 | 版本兼容 |
 
 ---
 
