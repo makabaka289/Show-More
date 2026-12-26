@@ -3,9 +3,7 @@ using System.Collections.Generic;
 using Godot;
 using MegaCrit.Sts2.Core.Entities.Players;
 using MegaCrit.Sts2.Core.Models;
-using MegaCrit.Sts2.Core.Nodes;
 using MegaCrit.Sts2.Core.Nodes.Cards;
-using MegaCrit.Sts2.Core.Nodes.Combat;
 
 namespace CardReminder.Scripts;
 
@@ -21,7 +19,6 @@ public sealed partial class TeammateCardTray : Control
     private const double SequentialStaggerSeconds = 0.075;
 
     private HBoxContainer _row = null!;
-    private NTargetManager? _targetManager;
     private readonly List<TeammateCardSlot> _activeSlots = [];
     private readonly Dictionary<CardModel, TeammateCardSlot> _slotsByModel = new(ReferenceEqualityComparer.Instance);
     private int _hoveredSlotCount;
@@ -98,26 +95,20 @@ public sealed partial class TeammateCardTray : Control
         _row.AddThemeConstantOverride("separation", (int)DefaultHorizontalGap);
         AddChild(_row);
 
-        _targetManager = NRun.Instance?.GlobalUi?.TargetManager;
-        if (_targetManager != null)
-        {
-            _targetManager.TargetingBegan += ClearCardHovers;
-        }
+        RunEventHub.TargetingBegan += ClearCardHovers;
     }
 
     public override void _ExitTree()
     {
-        if (GodotObject.IsInstanceValid(_targetManager))
-        {
-            _targetManager!.TargetingBegan -= ClearCardHovers;
-        }
+        RunEventHub.TargetingBegan -= ClearCardHovers;
 
         _trayFadeTween?.Kill();
         ClearSlotsImmediate();
         base._ExitTree();
     }
 
-    public void UpdateCards(Player? player, bool visibleInCombat, float cardScale, float? targetTrayGlobalX = null)
+    public void UpdateCards(Player? player, bool visibleInCombat, float cardScale,
+        CombatSynergyContext combatContext, float? targetTrayGlobalX = null)
     {
         if (!IsNodeReady())
         {
@@ -222,7 +213,7 @@ public sealed partial class TeammateCardTray : Control
             if (_slotsByModel.TryGetValue(card, out TeammateCardSlot? existing) && GodotObject.IsInstanceValid(existing) && !existing.IsExiting)
             {
                 existing.SetInteractable(!_isObscured);
-                existing.SetCard(card, scale);
+                existing.SetCard(card, scale, combatContext);
                 orderedSlots.Add(existing);
             }
             else
@@ -232,7 +223,7 @@ public sealed partial class TeammateCardTray : Control
                     HoverStateChanged = OnSlotHoverChanged
                 };
                 created.SetInteractable(!_isObscured);
-                created.SetCard(card, scale);
+                created.SetCard(card, scale, combatContext);
                 _row.AddChild(created);
 
                 if (!_isObscured)
@@ -293,11 +284,12 @@ public sealed partial class TeammateCardTray : Control
             return;
         }
 
+        var combatContext = TeammateHudCoordinator.GetCombatContext(_activeSlots[0].CardModel?.CombatState);
         foreach (TeammateCardSlot slot in _activeSlots)
         {
             if (GodotObject.IsInstanceValid(slot) && !slot.IsExiting)
             {
-                slot.RefreshVisualsOnly();
+                slot.RefreshVisualsOnly(combatContext);
             }
         }
     }

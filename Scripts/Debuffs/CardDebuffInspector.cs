@@ -44,7 +44,8 @@ internal static class CardDebuffInspector
         return new CombatSynergyContext(anyTracking);
     }
 
-    public static PlayedCardFacts? BuildPlayedCardFacts(CardModel? card, CombatSynergyContext? combatContext = null)
+    public static PlayedCardFacts? BuildPlayedCardFacts(
+        CardModel? card, CombatSynergyContext? combatContext = null, CardDebuffAnalysis? analysis = null)
     {
         if (card == null)
         {
@@ -70,7 +71,7 @@ internal static class CardDebuffInspector
         HashSet<string>? appliedPowerIds = null;
         if (card.TargetType is TargetType.AnyEnemy or TargetType.AllEnemies)
         {
-            CardDebuffAnalysis playedAnalysis = AnalyzeCard(card, combatContext);
+            CardDebuffAnalysis playedAnalysis = analysis ?? AnalyzeCard(card, combatContext);
             if (playedAnalysis.HasSynergyEffect)
             {
                 appliedPowerIds = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
@@ -92,7 +93,10 @@ internal static class CardDebuffInspector
             GrantsCardBlock: grantsCardBlock,
             CostsX: costsX,
             ResolvedEnergyCost: resolvedEnergyCost,
-            AppliedPowerIds: appliedPowerIds);
+            AppliedPowerIds: appliedPowerIds,
+            IsPower: card.Type == CardType.Power,
+            IsOstyAttack: card.Tags.Contains(CardTag.OstyAttack),
+            IgnoresBlockBonuses: card.Id.Entry == "ENTRENCH");
     }
 
     public static CardDebuffAnalysis AnalyzeCard(CardModel? card, CombatSynergyContext? combatContext = null)
@@ -121,8 +125,7 @@ internal static class CardDebuffInspector
             Entry.Logger.Warn($"[CardDebuffInspector] Affliction inspection failed for {card.Id}: {ex.Message}");
         }
 
-        // 1. Check declarative multiplayer synergy catalog mappings (Coordinate, Blaze, Knockdown, Tag Team,
-        // Flanking, Concoct, One for All, Enrapture, Yoga, and future expansions).
+        // 1. Check explicit multiplayer effects, including buffs applied to allies or the caster.
         try
         {
             if (SynergyCatalog.TryGetCardPowerIds(card.Id.ToString(), out IReadOnlyList<string> mappedPowerIds))
@@ -133,6 +136,21 @@ internal static class CardDebuffInspector
                         && ReminderRuleLogic.MatchesCombatCondition(spec.CombatCondition, context))
                     {
                         AddSynergySpecEffect(found, spec, fallbackIcon: null, fallbackTitle: null);
+                    }
+                }
+            }
+            else if (TargetsAlly(card.TargetType))
+            {
+                // Prefer the catalog for indirect or temporary buffs. Other ally cards
+                // can expose a standard buff using the game's own typed variable.
+                foreach (DynamicVar variable in card.DynamicVars.Values)
+                {
+                    if (TryGetPowerVarType(variable.GetType(), out Type? type) && type != null
+                        && ResolvePowerByType(type) is { } power
+                        && ReminderRuleLogic.CanSupplyAllyPower(power.Id.ToString(), variable.BaseValue, allyTarget: true)
+                        && SynergyCatalog.TryGetRule(power.Id.ToString(), out SynergyRuleSpec spec))
+                    {
+                        AddSynergySpecEffect(found, spec, null, null, power);
                     }
                 }
             }
@@ -164,7 +182,7 @@ internal static class CardDebuffInspector
                     PowerModel? power = ResolvePowerById(hoverTip.Id);
                     if (power != null)
                     {
-                        TryAddAutoDiscoveredEnemyDebuff(found, power, context, hoverTip.Icon, hoverTip.Title);
+                        TryAddAutoDiscoveredEnemyDebuff(found, card.Id.Entry, power, context, hoverTip.Icon, hoverTip.Title);
                     }
                 }
             }
@@ -195,7 +213,7 @@ internal static class CardDebuffInspector
 
                     if (isDebuff)
                     {
-                        TryAddAutoDiscoveredEnemyDebuff(found, power, context, fallbackIcon: null, fallbackTitle: null);
+                        TryAddAutoDiscoveredEnemyDebuff(found, card.Id.Entry, power, context, fallbackIcon: null, fallbackTitle: null);
                     }
                 }
             }
@@ -233,33 +251,64 @@ internal static class CardDebuffInspector
         return targetType is TargetType.AnyEnemy or TargetType.AllEnemies or TargetType.RandomEnemy;
     }
 
+    private static bool TargetsAlly(TargetType targetType)
+        => targetType is TargetType.AnyAlly or TargetType.AllAllies;
+
+    // Read the live model, never the localized card description. These inputs are used only
+    // by the hand preview and must not turn every poison or doom card into a play reminder.
+    internal static ComboInputs ReadComboInputs(CardModel card)
+    {
+        string entry = card.Id.Entry;
+        bool enemy = TargetsEnemy(card.TargetType);
+        bool ally = TargetsAlly(card.TargetType);
+        int? poison = null;
+        int? doom = null;
+        int energy = 0;
+        bool grantsBlock = false;
+        foreach (DynamicVar value in card.DynamicVars.Values)
+        {
+            switch (value)
+            {
+                case PowerVar<PoisonPower> when enemy:
+                    poison = value.IntValue;
+                    break;
+                case PowerVar<DoomPower> when enemy:
+                    doom = value.IntValue;
+                    break;
+                case CalculationBaseVar when entry == "NO_ESCAPE":
+                    // Its minimum is enough to cross a full Doom threshold.
+                    doom = value.IntValue;
+                    break;
+                case EnergyVar when ally:
+                    energy = value.IntValue;
+                    break;
+                case BlockVar when ally && value.IntValue > 0:
+                case CalculatedBlockVar when ally:
+                    grantsBlock = true;
+                    break;
+            }
+        }
+        return ReminderRuleLogic.ResolveComboInputs(entry, enemy, ally, poison, doom, energy,
+            grantsBlock && GrantsCardBlock(card), entry == "DEMONIC_SHIELD" && card.IsMutable ? card.Owner.Creature.Block : 0,
+            card.ExhaustOnNextPlay || card.Keywords.Contains(CardKeyword.Exhaust), card.Type == CardType.Power, card.IsDupe);
+    }
+
     public static bool GrantsCardBlock(CardModel card)
     {
         try
         {
-            if (card.GainsBlock)
-            {
-                return true;
-            }
-
-            foreach (DynamicVar dynVar in card.DynamicVars.Values)
-            {
-                if (dynVar is BlockVar or CalculatedBlockVar)
-                {
-                    return true;
-                }
-            }
+            // Mirror StretchPower. A BlockVar can also describe a delayed, unpowered effect.
+            return card.GainsBlock || card.Enchantment?.GainsBlock == true;
         }
         catch
         {
-            // Fall through safely.
+            return false;
         }
-
-        return false;
     }
 
     private static void TryAddAutoDiscoveredEnemyDebuff(
         Dictionary<string, DebuffInfo> found,
+        string cardEntry,
         PowerModel power,
         CombatSynergyContext context,
         Texture2D? fallbackIcon,
@@ -267,6 +316,7 @@ internal static class CardDebuffInspector
     {
         string powerId = power.Id.ToString();
         if (!SynergyCatalog.IsAutoDiscoveredEnemyPower(powerId)
+            || !ReminderRuleLogic.CanSupplyEnemyPower(cardEntry, powerId)
             || !SynergyCatalog.TryGetRule(powerId, out SynergyRuleSpec spec)
             || !ReminderRuleLogic.MatchesCombatCondition(spec.CombatCondition, context))
         {

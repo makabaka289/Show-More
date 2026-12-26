@@ -3,8 +3,11 @@ using MegaCrit.Sts2.Core.Combat;
 using MegaCrit.Sts2.Core.Entities.Multiplayer;
 using MegaCrit.Sts2.Core.Entities.Players;
 using MegaCrit.Sts2.Core.Localization;
+using MegaCrit.Sts2.Core.Models;
 using MegaCrit.Sts2.Core.Multiplayer.Game.Lobby;
+using MegaCrit.Sts2.Core.Multiplayer.Game.PeerInput;
 using MegaCrit.Sts2.Core.Nodes;
+using MegaCrit.Sts2.Core.Nodes.Combat;
 using MegaCrit.Sts2.Core.Nodes.Screens.Capstones;
 using MegaCrit.Sts2.Core.Nodes.Screens.Map;
 using MegaCrit.Sts2.Core.Nodes.Screens.Overlays;
@@ -34,7 +37,10 @@ public sealed partial class RunEventHub : Node
     internal static event Action<Player>? PlayerSynced;
     internal static event Action? RoomEntered;
     internal static event Action? HudOcclusionChanged;
+    internal static event Action? ViewportResized;
     internal static event Action? LocaleChanged;
+    internal static event Action<CardModel?>? LocalCardHovered;
+    internal static event Action? TargetingBegan;
 
     private readonly List<(GodotObject Source, StringName Signal, Callable Callback)> _hudSignals = [];
     private readonly List<IDisposable> _lifecycleSubscriptions = [];
@@ -42,6 +48,7 @@ public sealed partial class RunEventHub : Node
     private ActiveScreenContext? _screenContext;
     private RunManager? _runManager;
     private RunLobby? _lobby;
+    private HoveredModelTracker? _hoverTracker;
     private LocManager? _locale;
     private bool _hudObscuredOrHidden;
 
@@ -79,6 +86,8 @@ public sealed partial class RunEventHub : Node
         {
             _lobby.RemotePlayerDisconnected += OnRemotePlayerDisconnected;
             _lobby.PlayerRejoined += OnPlayerRejoined;
+            _hoverTracker = _runManager.HoveredModelTracker;
+            _hoverTracker.HoverChanged += OnHoverChanged;
         }
 
         _screenContext = ActiveScreenContext.Instance;
@@ -91,10 +100,14 @@ public sealed partial class RunEventHub : Node
         ConnectHudSignal(ui.MapScreen, NMapScreen.SignalName.Closed, screenChanged);
         ConnectHudSignal(ui.CapstoneContainer, NCapstoneContainer.SignalName.Changed, screenChanged);
         ConnectHudSignal(ui.Overlays, NOverlayStack.SignalName.Changed, screenChanged);
+        ConnectHudSignal(ui.TargetManager, NTargetManager.SignalName.TargetingBegan,
+            Callable.From(static () => TargetingBegan?.Invoke()));
 
         Callable visibilityChanged = Callable.From(OnHudTransformChanged);
         ConnectHudSignal(ui.MultiplayerPlayerContainer, CanvasItem.SignalName.VisibilityChanged, visibilityChanged);
         ConnectHudSignal(ui.MultiplayerPlayerContainer, CanvasItem.SignalName.ItemRectChanged, visibilityChanged);
+        ConnectHudSignal(GetViewport(), Viewport.SignalName.SizeChanged,
+            Callable.From(static () => ViewportResized?.Invoke()));
         OnScreenChanged();
     }
 
@@ -109,6 +122,12 @@ public sealed partial class RunEventHub : Node
             _combatManager.PlayerEndedTurn -= OnPlayerEndedTurn;
             _combatManager.PlayerUnendedTurn -= OnPlayerUnendedTurn;
             _combatManager = null;
+        }
+
+        if (_hoverTracker != null)
+        {
+            _hoverTracker.HoverChanged -= OnHoverChanged;
+            _hoverTracker = null;
         }
 
         if (_runManager != null)
@@ -188,6 +207,14 @@ public sealed partial class RunEventHub : Node
     private static void OnRoomEntered() => RoomEntered?.Invoke();
 
     private static void OnLocaleChanged() => LocaleChanged?.Invoke();
+
+    private void OnHoverChanged(ulong playerId)
+    {
+        if (playerId == _runManager?.NetService.NetId)
+        {
+            LocalCardHovered?.Invoke(_hoverTracker?.GetHoveredModel(playerId) as CardModel);
+        }
+    }
 
     private void OnScreenChanged()
     {

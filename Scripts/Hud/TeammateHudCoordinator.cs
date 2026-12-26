@@ -14,8 +14,14 @@ internal static class TeammateHudCoordinator
 
     private static readonly HashSet<TeammatePlayerStateAttachment> Rows = new(ReferenceEqualityComparer.Instance);
     private static readonly HashSet<TeammatePlayerStateAttachment> PendingRows = new(ReferenceEqualityComparer.Instance);
+    private static readonly CombatSynergyCache<ICombatState> Synergies = new(CardDebuffInspector.ResolveCombatContext);
     private static bool _refreshQueued;
     private static bool _occlusionQueued;
+
+    internal static CombatSynergyContext GetCombatContext(ICombatState? combat)
+        => combat == null || Rows.Count == 0
+            ? CardDebuffInspector.ResolveCombatContext(combat)
+            : Synergies.Get(combat, Engine.GetProcessFrames());
 
     internal static void Register(TeammatePlayerStateAttachment row)
     {
@@ -34,6 +40,7 @@ internal static class TeammateHudCoordinator
         PendingRows.Remove(row);
         if (Rows.Remove(row) && Rows.Count == 0)
         {
+            Synergies.Invalidate();
             RunEventHub.HudOcclusionChanged -= OnHudOcclusionChanged;
             ReminderCoordinator.Instance.OverlayVisibilityChanged -= OnHudOcclusionChanged;
         }
@@ -46,6 +53,8 @@ internal static class TeammateHudCoordinator
             return;
         }
 
+        // Multiple power changes can arrive between deferred callbacks in the same frame.
+        Synergies.Invalidate();
         PendingRows.Add(row);
         if (!_refreshQueued)
         {
@@ -117,12 +126,15 @@ internal static class TeammateHudCoordinator
                     budgets.Add(combat, budget);
                 }
 
-                effectiveScale = ComputeEffectiveCardScale(budget, vanilla, userScale);
+                // Count the party, not the visible trays. Hiding your own row or losing a
+                // teammate mid-fight should not resize the remaining cards.
+                float partyScale = HudCardScale.ForPartySize(userScale, combat.Players.Count);
+                effectiveScale = ComputeEffectiveCardScale(budget, vanilla, partyScale);
             }
 
             bool showCards = inCombat && ShouldShowCards(player, showOwnCards, showTeammateCards);
             row.SetOccluded(obscured);
-            row.Refresh(showCards, effectiveScale);
+            row.Refresh(showCards, effectiveScale, showCards ? GetCombatContext(player.Creature?.CombatState) : default);
         }
     }
 

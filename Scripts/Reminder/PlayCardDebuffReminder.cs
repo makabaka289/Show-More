@@ -28,6 +28,7 @@ public sealed partial class PlayCardDebuffReminder : Control
     private ulong _shownAtMsec;
 
     internal event Action<PlayCardDebuffReminder>? Closed;
+    internal static event Action<float>? ToastHeightChanged;
 
     internal bool IsShowing => IsInsideTree() && !_dismissing;
 
@@ -165,6 +166,10 @@ public sealed partial class PlayCardDebuffReminder : Control
 
         Vector2 size = _cardPanel.Size.X > 1f ? _cardPanel.Size : _cardPanel.GetCombinedMinimumSize();
         _cardPanel.PivotOffset = size * 0.5f;
+        if (!_wasPlayIntercepted && !_dismissing)
+        {
+            ToastHeightChanged?.Invoke(size.Y);
+        }
     }
 
     private void OnOverlayGuiInput(InputEvent @event)
@@ -195,6 +200,10 @@ public sealed partial class PlayCardDebuffReminder : Control
 
         _dismissing = true;
         _toastLifetime?.Kill();
+        if (!_wasPlayIntercepted)
+        {
+            ToastHeightChanged?.Invoke(0);
+        }
         MouseFilter = MouseFilterEnum.Ignore;
         SetProcessInput(false);
 

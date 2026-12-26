@@ -222,7 +222,7 @@ public sealed partial class TeammatePlayerStateAttachment : Node
         }
     }
 
-    internal void Refresh(bool showCards, float effectiveScale)
+    internal void Refresh(bool showCards, float effectiveScale, CombatSynergyContext combatContext)
     {
         if (!IsInsideTree() || Vanilla is not { IsAttached: true } vanilla)
         {
@@ -239,7 +239,7 @@ public sealed partial class TeammatePlayerStateAttachment : Node
         vanilla.RefreshHeaderHeight();
         PositionResourceBar();
         float? targetTrayGlobalX = PositionCardTray();
-        _cardTray?.UpdateCards(Player, showCards, effectiveScale, targetTrayGlobalX);
+        _cardTray?.UpdateCards(Player, showCards, effectiveScale, combatContext, targetTrayGlobalX);
         ApplyPlayerStateHeight();
     }
 

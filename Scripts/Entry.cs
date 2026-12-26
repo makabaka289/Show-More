@@ -2,6 +2,8 @@ using System.Reflection;
 using MegaCrit.Sts2.Core.Logging;
 using MegaCrit.Sts2.Core.Modding;
 using MegaCrit.Sts2.Core.Nodes;
+using MegaCrit.Sts2.Core.Nodes.Cards.Holders;
+using MegaCrit.Sts2.Core.Nodes.CommonUi;
 using MegaCrit.Sts2.Core.Nodes.Multiplayer;
 using STS2RitsuLib;
 using STS2RitsuLib.Patching.Core;
@@ -30,6 +32,24 @@ public static class Entry
             new NodeAttachmentOptions
             {
                 Name = "CardReminderRunEventHub",
+                DuplicatePolicy = NodeAttachmentDuplicatePolicy.ReuseExistingByName
+            });
+
+        attachments.RegisterReadyChild<NGlobalUi, HandComboPreview>(
+            "hand_combo_preview",
+            static _ => new HandComboPreview(),
+            new NodeAttachmentOptions
+            {
+                Name = "CardReminderComboPreview",
+                DuplicatePolicy = NodeAttachmentDuplicatePolicy.ReuseExistingByName
+            });
+
+        attachments.RegisterReadyChild<NHandCardHolder, ComboCardHighlight>(
+            "hand_combo_highlight",
+            static _ => new ComboCardHighlight(),
+            new NodeAttachmentOptions
+            {
+                Name = ComboCardHighlight.NodeName,
                 DuplicatePolicy = NodeAttachmentDuplicatePolicy.ReuseExistingByName
             });
 

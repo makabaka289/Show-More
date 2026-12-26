@@ -18,6 +18,8 @@ internal interface IReminderRule
     bool AllowsCard(PlayerCombatState playerState, CardModel card, bool onlyPlayable) => true;
 
     Predicate<DebuffInfo>? CreateDebuffFilter(ReminderEvaluationContext context) => null;
+
+    string? SuggestPair(ComboCandidate first, ComboCandidate second, ComboTargets targets) => null;
 }
 
 internal sealed class TriggerScopeRule : IReminderRule

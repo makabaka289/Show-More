@@ -20,6 +20,31 @@ public sealed class CardReminderConfigTests
     }
 
     [Fact]
+    public void MissingComboPreviewDefaultsOnEvenWithZoomAndRemindersOff()
+    {
+        var config = JsonSerializer.Deserialize<CardReminderConfig>(
+            """{"SchemaVersion":2,"HoverZoomEnabled":false,"ReminderTriggerScope":"none"}""");
+
+        Assert.NotNull(config);
+        Assert.True(config.ShowComboPreview);
+        Assert.False(config.HoverZoomEnabled);
+        Assert.Equal("none", CardReminderConfig.ResolveEffectiveTriggerScope(config));
+    }
+
+    [Theory]
+    [InlineData(null, true)]
+    [InlineData(true, true)]
+    [InlineData(false, false)]
+    public void ComboPreviewPreservesExplicitChoiceAcrossSaveAndReload(bool? value, bool expected)
+    {
+        var config = new CardReminderConfig { ShowComboPreview = value };
+        var reloaded = JsonSerializer.Deserialize<CardReminderConfig>(JsonSerializer.Serialize(config));
+
+        Assert.NotNull(reloaded);
+        Assert.Equal(expected, CardReminderConfig.NormalizeShowComboPreview(reloaded.ShowComboPreview));
+    }
+
+    [Fact]
     public void V1DisabledReminderMigratesToNoneTriggerScope()
     {
         CardReminderConfig? config = JsonSerializer.Deserialize<CardReminderConfig>(

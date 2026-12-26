@@ -90,6 +90,17 @@ public static class CardReminderSettings
             }),
         static () => CardReminderConfig.DefaultHoverZoomDelaySeconds);
 
+    private static readonly IModSettingsValueBinding<bool> ShowComboPreviewBinding = ModSettingsBindings.WithDefault(
+        new ModSettingsValueBinding<CardReminderConfig, bool>(
+            Entry.ModId, DataKey, SaveScope.Global,
+            static s => CardReminderConfig.NormalizeShowComboPreview(s.ShowComboPreview),
+            static (s, v) =>
+            {
+                s.ShowComboPreview = v;
+                NotifyChanged(SettingsArea.Hover);
+            }),
+        static () => CardReminderConfig.DefaultShowComboPreview);
+
     private static readonly IModSettingsValueBinding<bool> InterceptFirstPlayBinding = ModSettingsBindings.WithDefault(
         new ModSettingsValueBinding<CardReminderConfig, bool>(
             Entry.ModId, DataKey, SaveScope.Global,
@@ -129,6 +140,7 @@ public static class CardReminderSettings
     public static float CardScale => CardReminderConfig.NormalizeCardScalePercent(SafeRead(CardScalePercentBinding, 26)) / 100f;
     public static bool HoverZoomEnabled => SafeRead(HoverZoomEnabledBinding, true);
     public static double HoverZoomDelaySeconds => SafeRead(HoverZoomDelayBinding, CardReminderConfig.DefaultHoverZoomDelaySeconds);
+    public static bool ShowComboPreview => SafeRead(ShowComboPreviewBinding, CardReminderConfig.DefaultShowComboPreview);
     public static ReminderTriggerScope TriggerScope => CardReminderConfig.ParseTriggerScope(SafeRead(ReminderTriggerScopeBinding, "all"));
     public static bool EnablePlayCardReminder => TriggerScope != ReminderTriggerScope.None;
     public static bool InterceptFirstPlayOnReminder => SafeRead(InterceptFirstPlayBinding, false);
@@ -160,7 +172,9 @@ public static class CardReminderSettings
                     valueFormatter: static v => $"{v}%")
                 .AddToggle("hover_zoom", ShowMoreText.Setting("hover_zoom"), HoverZoomEnabledBinding)
                 .AddSlider("hover_zoom_delay", ShowMoreText.Setting("hover_zoom_delay"), HoverZoomDelayBinding,
-                    0, CardReminderConfig.MaxHoverZoomDelaySeconds, 0.1, ShowMoreText.Seconds))
+                    0, CardReminderConfig.MaxHoverZoomDelaySeconds, 0.1, ShowMoreText.Seconds)
+                .AddToggle("show_combo_preview", ShowMoreText.Setting("show_combo_preview"), ShowComboPreviewBinding,
+                    ShowMoreText.Setting("combo_preview_description")))
             .AddSection("reminder", section => section
                 .WithTitle(ShowMoreText.Setting("reminders"))
                 .AddChoice("trigger_scope", ShowMoreText.Setting("trigger_scope"), ReminderTriggerScopeBinding,

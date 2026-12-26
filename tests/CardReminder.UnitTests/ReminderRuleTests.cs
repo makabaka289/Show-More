@@ -31,6 +31,9 @@ public sealed class ReminderRuleTests
             "CARD.TAG_TEAM",
             "CARD.FLANKING",
             "CARD.CONCOCT",
+            "CARD.FADE",
+            "CARD.UNDERWORLD",
+            "CARD.IMITATION_LEARNING",
             "CARD.ONE_FOR_ALL",
             "CARD.ENRAPTURE",
             "CARD.YOGA"
@@ -59,6 +62,33 @@ public sealed class ReminderRuleTests
         // Vulnerable and Weak remain auto-discovered for all enemy-targeting debuff cards.
         Assert.True(SynergyCatalog.IsAutoDiscoveredEnemyPower(SynergyCatalog.VulnerablePowerId));
         Assert.True(SynergyCatalog.IsAutoDiscoveredEnemyPower(SynergyCatalog.WeakPowerId));
+    }
+
+    [Theory]
+    [InlineData("CARD.FADE", SynergyCatalog.FadePowerId, SynergyCatalog.DexterityPowerId, false, true, false)]
+    [InlineData("CARD.UNDERWORLD", SynergyCatalog.UnderworldPowerId, SynergyCatalog.DoomPowerId, true, false, false)]
+    [InlineData("CARD.IMITATION_LEARNING", SynergyCatalog.ImitationLearningPowerId, SynergyCatalog.ImitationLearningPowerId, false, false, true)]
+    public void AllySetupsMatchOnlyTheirCorrespondingPlays(
+        string cardId, string powerId, string iconId, bool attack, bool block, bool power)
+    {
+        Assert.True(SynergyCatalog.TryGetCardPowerIds(cardId, out var powerIds));
+        Assert.Equal(powerId, Assert.Single(powerIds));
+        Assert.True(SynergyCatalog.TryGetRule(powerId, out var spec));
+        Assert.Equal(EffectKind.AllyBuff, spec.Kind);
+        Assert.Equal(iconId, spec.IconPowerId);
+
+        var strike = new PlayedCardFacts(IsAttack: true, IsSkill: false, TargetsEnemy: true, TargetsSingleEnemy: true,
+            GrantsCardBlock: false, CostsX: false, ResolvedEnergyCost: 1);
+        var defend = strike with { IsAttack = false, IsSkill = true, TargetsEnemy = false, TargetsSingleEnemy = false, GrantsCardBlock = true };
+        var powerCard = defend with { IsSkill = false, GrantsCardBlock = false, IsPower = true };
+
+        Assert.Equal(attack, ReminderRuleLogic.MatchesPlayedCard(spec, strike));
+        Assert.Equal(attack, ReminderRuleLogic.MatchesPlayedCard(spec, strike with { TargetsSingleEnemy = false }));
+        Assert.Equal(block, ReminderRuleLogic.MatchesPlayedCard(spec, defend));
+        Assert.Equal(attack || block, ReminderRuleLogic.MatchesPlayedCard(spec, strike with { GrantsCardBlock = true }));
+        Assert.Equal(power, ReminderRuleLogic.MatchesPlayedCard(spec, powerCard));
+        Assert.False(ReminderRuleLogic.MatchesPlayedCard(spec, defend with { GrantsCardBlock = false }));
+        Assert.False(ReminderRuleLogic.MatchesPlayedCard(spec, powerCard with { IsPower = false }));
     }
 
     [Theory]

@@ -2,13 +2,13 @@
   "id": "CardReminder",
   "name": "ShowMore",
   "author": "ShowMore",
-  "description": "Displays teammate hands, gold, and potions, highlights synergy and debuff cards, and provides optional combat reminders.",
-  "version": "0.2.1",
+  "description": "See teammates’ hands, gold, and potions. Hover over a card to preview combos and play order. You can also get reminders when you play.",
+  "version": "0.3.0",
   "min_game_version": "0.113.1",
   "has_pck": false,
   "has_dll": true,
   "affects_gameplay": false,
   "dependencies": [
-    { "id": "STS2-RitsuLib", "min_version": "0.6.19" }
+    { "id": "STS2-RitsuLib", "min_version": "0.6.27" }
   ]
 }

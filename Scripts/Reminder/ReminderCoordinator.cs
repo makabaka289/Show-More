@@ -55,7 +55,7 @@ internal sealed class ReminderCoordinator
 
         try
         {
-            return CapturePlay(card, target, pausePlay: true) is { } play && TryShow(play);
+            return CapturePlay(card, target, pausePlay: true, out var context) is { } play && TryShow(play, context);
         }
         catch (Exception ex)
         {
@@ -73,7 +73,7 @@ internal sealed class ReminderCoordinator
 
         try
         {
-            if (CapturePlay(card, target, pausePlay: false) is { } play)
+            if (CapturePlay(card, target, pausePlay: false, out _) is { } play)
             {
                 // Leave the native action enqueue path before inspecting teammate hands.
                 Callable.From(() => ShowPassive(play)).CallDeferred();
@@ -97,8 +97,10 @@ internal sealed class ReminderCoordinator
         }
     }
 
-    private static PlayContext? CapturePlay(CardModel card, Creature? target, bool pausePlay)
+    private static PlayContext? CapturePlay(CardModel card, Creature? target, bool pausePlay,
+        out CombatSynergyContext combatContext)
     {
+        combatContext = default;
         if (!CardReminderSettings.EnablePlayCardReminder || !CombatManager.Instance.IsInProgress
             || !LocalContext.IsMine(card)
             || card.Owner is not { PlayerCombatState: { } state } owner
@@ -108,7 +110,7 @@ internal sealed class ReminderCoordinator
             return null;
         }
 
-        CombatSynergyContext combatContext = CardDebuffInspector.ResolveCombatContext(combat);
+        combatContext = CardDebuffInspector.ResolveCombatContext(combat);
         PlayedCardFacts? playedFacts = CardDebuffInspector.BuildPlayedCardFacts(card, combatContext);
         return new PlayContext(card, playedFacts, target, owner, combat, combat.RoundNumber, state.TurnNumber, pausePlay);
     }
@@ -123,7 +125,7 @@ internal sealed class ReminderCoordinator
             && play.Owner.PlayerCombatState?.TurnNumber == play.Turn
             && !CombatManager.Instance.IsPlayerReadyToEndTurn(play.Owner);
 
-    private bool TryShow(PlayContext play)
+    private bool TryShow(PlayContext play, CombatSynergyContext? combatContext = null)
     {
         if (!IsCurrent(play) || !_rules.AllowsTrigger(play.PlayedFacts, CardReminderSettings.TriggerScope))
         {
@@ -141,7 +143,8 @@ internal sealed class ReminderCoordinator
             return false;
         }
 
-        List<TeammateDebuffSummary> current = CollectCurrent(play);
+        // Only the synchronous pause path can reuse the context captured before play.
+        List<TeammateDebuffSummary> current = CollectCurrent(play, combatContext);
         List<TeammateDebuffSummary> opportunities = FilterDebuffs(current, (id, power) => !_turn.HasShown(id, power));
         if (opportunities.Count == 0)
         {
@@ -287,7 +290,7 @@ internal sealed class ReminderCoordinator
         }
     }
 
-    private List<TeammateDebuffSummary> CollectCurrent(PlayContext play)
+    private List<TeammateDebuffSummary> CollectCurrent(PlayContext play, CombatSynergyContext? combatContext = null)
         => _rules.CollectTeammateDebuffs(
             play.Combat,
             play.Owner,
@@ -295,7 +298,8 @@ internal sealed class ReminderCoordinator
             play.PausePlay || CardReminderSettings.ReminderOnlyPlayableDebuffs,
             play.Card,
             CardReminderSettings.TriggerScope,
-            play.PlayedFacts);
+            play.PlayedFacts,
+            combatContext);
 
     private void UpdateRows(ActiveReminder active, IReadOnlyList<TeammateDebuffSummary> current, bool force = false)
     {

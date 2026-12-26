@@ -15,20 +15,22 @@ namespace CardReminder.Scripts;
 /// <summary>
 /// Displays a real scaled NCard with live art/numbers, vanilla playable edge highlight for normal cards,
 /// bright debuff outer border for playable debuff cards, darkened face + colored border for unplayable debuff cards,
-/// top-right debuff icon badges, smooth sequential transitions, and 3x in-place hover zoom.
+/// top-right debuff icon badges, smooth sequential transitions, and viewport-relative hover zoom.
 /// </summary>
 public sealed partial class TeammateCardSlot : Control
 {
-    private const float HoverZoomFactor = 3.0f;
     private const float DebuffBadgeIconSize = 17f;
     private const float DebuffBadgeColumnWidth = 23f;
+    private const float BadgeOverhang = 6f;
     private static readonly Color UnplayableDebuffTint = new(0.48f, 0.48f, 0.52f, 1.0f);
 
     private Control _visualRoot = null!;
     private Panel _highlightFrame = null!;
+    private ComboCardHighlight _comboHighlight = null!;
     private VBoxContainer _debuffBadgeColumn = null!;
     private NCard? _cardNode;
     private CardModel? _cardModel;
+    private CombatSynergyContext _combatContext;
     private CardDebuffAnalysis _debuffAnalysis = CardDebuffAnalysis.None;
     private float _baseScale = 0.26f;
     private bool _isHovered;
@@ -44,15 +46,22 @@ public sealed partial class TeammateCardSlot : Control
     private string _cachedDebuffSignature = string.Empty;
     private int _cachedVanillaGlowState;
     private Tween? _hoverDelayTween;
+    private NHoverTipSet? _hoverTips;
+    private HoverTipAlignment _tipSide;
     private Tween? _zoomTween;
     private Tween? _pulseTween;
     private Tween? _transitionTween;
 
     public Action<bool>? HoverStateChanged { get; set; }
+    internal static event Action<TeammateCardSlot, bool>? PreviewHoverChanged;
+    internal event Action? HoverBoundsChanged;
 
     public CardModel? CardModel => _cardModel;
 
     public bool IsExiting => _isExiting;
+    internal Rect2 HoverBounds { get; private set; }
+    internal float HoverTipReserveWidth { get; private set; }
+    internal float HoverZoomFactor => _visualRoot?.Scale.X ?? 1f;
 
     public override void _Ready()
     {
@@ -76,6 +85,9 @@ public sealed partial class TeammateCardSlot : Control
             ZIndex = 0
         };
         _visualRoot.AddChild(_highlightFrame);
+
+        _comboHighlight = new ComboCardHighlight { Name = ComboCardHighlight.NodeName, Slot = this };
+        _visualRoot.AddChild(_comboHighlight);
 
         _debuffBadgeColumn = new VBoxContainer
         {
@@ -109,11 +121,10 @@ public sealed partial class TeammateCardSlot : Control
 
         MouseEntered -= OnMouseEntered;
         MouseExited -= OnMouseExited;
-        CancelPendingHover();
+        ClearHoverBeforeDetach();
         _zoomTween?.Kill();
         _pulseTween?.Kill();
         _transitionTween?.Kill();
-        NHoverTipSet.Remove(this);
 
         if (_cardNode != null && GodotObject.IsInstanceValid(_cardNode))
         {
@@ -142,11 +153,16 @@ public sealed partial class TeammateCardSlot : Control
     public void ClearHoverBeforeDetach()
     {
         CancelPendingHover();
+        _hoverTips = null;
+        HoverTipReserveWidth = 0f;
         NHoverTipSet.Remove(this);
         if (_isHovered)
         {
             _isHovered = false;
+            SetNotifyTransform(false);
+            RunEventHub.ViewportResized -= OnHoverLayoutChanged;
             HoverStateChanged?.Invoke(false);
+            PreviewHoverChanged?.Invoke(this, false);
         }
     }
 
@@ -161,7 +177,7 @@ public sealed partial class TeammateCardSlot : Control
 
         _zoomTween?.Kill();
         _zoomTween = null;
-        _visualRoot.Scale = Vector2.One;
+        SetVisualZoom(1f);
         _visualRoot.Position = GetRestVisualPosition();
         ZIndex = 0;
     }
@@ -184,11 +200,13 @@ public sealed partial class TeammateCardSlot : Control
         }
     }
 
-    public void SetCard(CardModel card, float baseScale)
+    public void SetCard(CardModel card, float baseScale, CombatSynergyContext combatContext)
     {
         bool scaleChanged = !Mathf.IsEqualApprox(_baseScale, baseScale);
         _baseScale = baseScale;
         _cardModel = card;
+        // New slots receive their card before AddChild invokes _Ready.
+        _combatContext = combatContext;
 
         if (!IsNodeReady())
         {
@@ -201,6 +219,7 @@ public sealed partial class TeammateCardSlot : Control
         }
 
         AttachOrUpdateCard(card);
+        _comboHighlight.RefreshRole();
     }
 
     /// <summary>
@@ -242,6 +261,7 @@ public sealed partial class TeammateCardSlot : Control
         }
 
         _isExiting = true;
+        _comboHighlight?.RefreshRole();
         MouseFilter = MouseFilterEnum.Ignore;
         ClearHoverBeforeDetach();
 
@@ -277,7 +297,7 @@ public sealed partial class TeammateCardSlot : Control
         }));
     }
 
-    public void RefreshVisualsOnly()
+    public void RefreshVisualsOnly(CombatSynergyContext combatContext)
     {
         if (!IsNodeReady() || _isExiting || _cardModel == null)
         {
@@ -289,6 +309,7 @@ public sealed partial class TeammateCardSlot : Control
             _cardNode.UpdateVisuals(PileType.Hand, CardPreviewMode.Normal);
         }
 
+        _combatContext = combatContext;
         ApplyCardHighlightAndState(_cardModel);
     }
 
@@ -311,17 +332,23 @@ public sealed partial class TeammateCardSlot : Control
         Vector2 frameSize = slotSize + framePadding;
         _highlightFrame.Size = frameSize;
         _highlightFrame.Position = -frameSize * 0.5f;
+        _comboHighlight.SetCardSize(slotSize);
 
         // Top-right corner of the card (vertical VBoxContainer stacking debuff icons downward along right edge)
-        _debuffBadgeColumn.Size = new Vector2(DebuffBadgeColumnWidth, slotSize.Y);
+        float badgeScale = Mathf.Clamp(_baseScale / HudCardScale.ReferenceScale, 0.6f, 1f);
+        _debuffBadgeColumn.Scale = Vector2.One * badgeScale;
+        _debuffBadgeColumn.Size = new Vector2(DebuffBadgeColumnWidth, slotSize.Y / badgeScale);
         _debuffBadgeColumn.CustomMinimumSize = new Vector2(DebuffBadgeColumnWidth, 0f);
-        _debuffBadgeColumn.Position = new Vector2(slotSize.X * 0.5f - DebuffBadgeColumnWidth + 5f, -slotSize.Y * 0.5f - 6f);
+        _debuffBadgeColumn.Position = new Vector2(
+            slotSize.X * 0.5f - (DebuffBadgeColumnWidth - 5f) * badgeScale, -slotSize.Y * 0.5f - BadgeOverhang * badgeScale);
 
         if (_cardNode != null && GodotObject.IsInstanceValid(_cardNode))
         {
             _cardNode.Scale = Vector2.One * _baseScale;
             _cardNode.Position = -_cardNode.Size * 0.5f * _baseScale;
         }
+
+        OnHoverLayoutChanged();
     }
 
     private void AttachOrUpdateCard(CardModel card)
@@ -372,7 +399,7 @@ public sealed partial class TeammateCardSlot : Control
 
     private void ApplyCardHighlightAndState(CardModel card)
     {
-        _debuffAnalysis = CardDebuffInspector.AnalyzeCard(card);
+        _debuffAnalysis = CardDebuffInspector.AnalyzeCard(card, _combatContext);
         _isPlayable = EvaluatePlayableByOwner(card);
 
         bool hasEnemyDebuff = _debuffAnalysis.HasEnemyDebuff && _debuffAnalysis.PrimaryHighlightColor.HasValue;
@@ -685,23 +712,47 @@ public sealed partial class TeammateCardSlot : Control
             return;
         }
 
-        double delay = CardReminderSettings.HoverZoomEnabled ? CardReminderSettings.HoverZoomDelaySeconds : 0;
+        double delay = CardReminderSettings.HoverZoomDelaySeconds;
         if (delay <= 0)
         {
-            ShowHover();
+            FinishHoverDelay();
             return;
+        }
+
+        if (!CardReminderSettings.HoverZoomEnabled)
+        {
+            // Keyword tips remain immediate. Only the preview waits in this mode.
+            BeginHover();
+            AlignHoverTips();
+            if (!CardReminderSettings.ShowComboPreview)
+            {
+                return;
+            }
         }
 
         _hoverDelayTween = CreateTween().SetIgnoreTimeScale();
         _hoverDelayTween.TweenInterval(delay);
-        _hoverDelayTween.TweenCallback(Callable.From(() =>
+        _hoverDelayTween.TweenCallback(Callable.From(FinishHoverDelay));
+    }
+
+    private void FinishHoverDelay()
+    {
+        _hoverDelayTween = null;
+        if (!CanShowHover())
         {
-            _hoverDelayTween = null;
-            if (CanShowHover())
-            {
-                ShowHover();
-            }
-        }));
+            return;
+        }
+        bool starting = !_isHovered;
+        if (starting)
+        {
+            BeginHover();
+        }
+        // The preview resolves its occupied space synchronously, before the first tip is created.
+        PreviewHoverChanged?.Invoke(this, true);
+        if (starting && _isHovered)
+        {
+            AlignHoverTips();
+        }
     }
 
     private void CancelPendingHover()
@@ -710,54 +761,140 @@ public sealed partial class TeammateCardSlot : Control
         _hoverDelayTween = null;
     }
 
-    private void ShowHover()
+    private void BeginHover()
     {
         _isHovered = true;
         HoverStateChanged?.Invoke(true);
+        SetNotifyTransform(true);
+        RunEventHub.ViewportResized += OnHoverLayoutChanged;
+        UpdateHoverGeometry(animate: true);
+    }
 
+    public override void _Notification(int what)
+    {
+        // Also follows movement of the tray or player row, not just changes to this slot.
+        if (what == NotificationTransformChanged)
+        {
+            OnHoverLayoutChanged();
+        }
+    }
+
+    private void OnHoverLayoutChanged()
+    {
+        if (!_isHovered || _isExiting || !IsInsideTree())
+        {
+            return;
+        }
+        UpdateHoverGeometry(animate: false);
+        if (_hoverTips != null)
+        {
+            AlignHoverTips();
+        }
+        HoverBoundsChanged?.Invoke();
+    }
+
+    private void UpdateHoverGeometry(bool animate)
+    {
+        // The HBox can stretch the slot vertically. Use the card face in canvas coordinates
+        // for the tween, the keyword tips and the combo panel alike.
+        Transform2D transform = GetGlobalTransform();
+        Rect2 face = transform * new Rect2(Vector2.Zero, NCard.defaultSize * _baseScale);
         Vector2 targetVisualPos = GetRestVisualPosition();
-        if (CardReminderSettings.HoverZoomEnabled)
+        float zoom = 1f;
+        bool enlarge = CardReminderSettings.HoverZoomEnabled;
+        if (enlarge)
         {
-            ZIndex = 10;
-            targetVisualPos = ComputeClampedZoomCenter(HoverZoomFactor);
-
-            _zoomTween?.Kill();
-            _zoomTween = CreateTween().SetParallel();
-            _zoomTween.TweenProperty(_visualRoot, "scale", Vector2.One * HoverZoomFactor, 0.14)
-                .SetTrans(Tween.TransitionType.Cubic)
-                .SetEase(Tween.EaseType.Out);
-            _zoomTween.TweenProperty(_visualRoot, "position", targetVisualPos, 0.14)
-                .SetTrans(Tween.TransitionType.Cubic)
-                .SetEase(Tween.EaseType.Out);
+            Rect2 viewport = GetCanvasTransform().AffineInverse() * GetViewportRect();
+            float pixelsPerUnit = (GetViewport().GetScreenTransform() * GetCanvasTransform()).Y.Length();
+            zoom = HudCardScale.HoverZoom(face.Size.X, face.Size.Y, viewport.Size.X, viewport.Size.Y, pixelsPerUnit);
+            Vector2 half = face.Size * (zoom * 0.5f);
+            float overhang = Mathf.Max(4f, BadgeOverhang * _debuffBadgeColumn.Scale.Y) * zoom * transform.Y.Length();
+            Vector2 center = ComputeClampedZoomCenter(face.GetCenter(), half, viewport, overhang);
+            HoverBounds = new Rect2(center - half, half * 2f);
+            targetVisualPos = transform.AffineInverse() * center;
+        }
+        else
+        {
+            HoverBounds = face;
         }
 
-        if (_cardModel != null)
+        ZIndex = enlarge ? 10 : 0;
+        // A short delay can bring the pointer here during a staggered entrance.
+        _transitionTween?.Kill();
+        _visualRoot.Modulate = Colors.White;
+        _zoomTween?.Kill();
+        if (animate && enlarge)
         {
-            NHoverTipSet? tips = NHoverTipSet.CreateAndShow(this, _cardModel.HoverTips, HoverTipAlignment.None);
-            if (tips != null)
-            {
-                Vector2 zoomedHalf = Size * (CardReminderSettings.HoverZoomEnabled ? HoverZoomFactor * 0.5f : 0.5f);
-                Vector2 cardCenterGlobal = GlobalPosition + targetVisualPos;
-                const float tipGap = 12f;
-                Rect2 zoomedRect = new(
-                    new Vector2(cardCenterGlobal.X - zoomedHalf.X - tipGap, cardCenterGlobal.Y - zoomedHalf.Y),
-                    new Vector2(zoomedHalf.X * 2f + tipGap * 2f, zoomedHalf.Y * 2f));
-
-                HoverTipAlignment alignment = HoverTipAlignment.Right;
-                if (IsInsideTree())
-                {
-                    Rect2 visibleRect = GetCanvasTransform().AffineInverse() * GetViewportRect();
-                    float rightSpace = visibleRect.End.X - zoomedRect.End.X;
-                    float leftSpace = zoomedRect.Position.X - visibleRect.Position.X;
-                    if (rightSpace < NHoverTipSet.hoverTipWidth + 16f && leftSpace > rightSpace)
-                    {
-                        alignment = HoverTipAlignment.Left;
-                    }
-                }
-
-                tips.SetAlignment(zoomedRect, alignment);
-            }
+            AnimateZoom(zoom, targetVisualPos, 0.14);
         }
+        else
+        {
+            SetVisualZoom(zoom);
+            _visualRoot.Position = targetVisualPos;
+        }
+    }
+
+    // Preview availability can change while the pointer stays on the same card.
+    internal void SetHoverTipReserve(float width)
+    {
+        if (!_isHovered || HoverTipReserveWidth == width)
+        {
+            return;
+        }
+        HoverTipReserveWidth = width;
+        if (_hoverTips != null)
+        {
+            AlignHoverTips();
+        }
+    }
+
+    private void AlignHoverTips()
+    {
+        if (_cardModel == null)
+        {
+            return;
+        }
+
+        Rect2 anchor = HoverBounds.GrowIndividual(12f, 0f, 12f, 0f);
+        Rect2 viewport = GetCanvasTransform().AffineInverse() * GetViewportRect();
+        float rightSpace = viewport.End.X - anchor.End.X;
+        float leftSpace = anchor.Position.X - viewport.Position.X;
+        float required = NHoverTipSet.hoverTipWidth + 16f;
+        bool useLeft = rightSpace < required + HoverTipReserveWidth && (leftSpace >= required || leftSpace > rightSpace);
+        HoverTipAlignment side = useLeft ? HoverTipAlignment.Left : HoverTipAlignment.Right;
+        if (_hoverTips == null || _tipSide != side)
+        {
+            // Vanilla sets ReverseFill on left alignment and doesn't clear it on right alignment.
+            // Replacing the owner's set on a side change also resets overflow corrections.
+            _tipSide = side;
+            _hoverTips = HudHoverTips.Show(this, _cardModel.HoverTips, anchor, side);
+        }
+        else if (GodotObject.IsInstanceValid(_hoverTips) && !_hoverTips.IsQueuedForDeletion())
+        {
+            _hoverTips.SetAlignment(anchor, side);
+        }
+    }
+
+    private void SetVisualZoom(float zoom)
+    {
+        _visualRoot.Scale = Vector2.One * zoom;
+        if (_comboHighlight.Visible)
+        {
+            // Godot caches draw commands. A partner can light this card up while it shrinks.
+            _comboHighlight.QueueRedraw();
+        }
+    }
+
+    private Tween AnimateZoom(float zoom, Vector2 position, double duration)
+    {
+        _zoomTween = CreateTween().SetParallel();
+        _zoomTween.TweenMethod(Callable.From<float>(SetVisualZoom), HoverZoomFactor, zoom, duration)
+            .SetTrans(Tween.TransitionType.Cubic)
+            .SetEase(Tween.EaseType.Out);
+        _zoomTween.TweenProperty(_visualRoot, "position", position, duration)
+            .SetTrans(Tween.TransitionType.Cubic)
+            .SetEase(Tween.EaseType.Out);
+        return _zoomTween;
     }
 
     private void OnMouseExited()
@@ -770,14 +907,7 @@ public sealed partial class TeammateCardSlot : Control
         }
 
         _zoomTween?.Kill();
-        _zoomTween = CreateTween().SetParallel();
-        _zoomTween.TweenProperty(_visualRoot, "scale", Vector2.One, 0.16)
-            .SetTrans(Tween.TransitionType.Cubic)
-            .SetEase(Tween.EaseType.Out);
-        _zoomTween.TweenProperty(_visualRoot, "position", GetRestVisualPosition(), 0.16)
-            .SetTrans(Tween.TransitionType.Cubic)
-            .SetEase(Tween.EaseType.Out);
-        _zoomTween.Chain().TweenCallback(Callable.From(() =>
+        AnimateZoom(1f, GetRestVisualPosition(), 0.16).Chain().TweenCallback(Callable.From(() =>
         {
             if (!_isHovered && GodotObject.IsInstanceValid(this))
             {
@@ -786,34 +916,13 @@ public sealed partial class TeammateCardSlot : Control
         }));
     }
 
-    /// <summary>
-    /// Keeps the 3x zoomed card centered in-place while leaving clearance below the TopBar
-    /// (so local player's TopBar potion menu/icons are never covered) and within screen edges.
-    /// </summary>
-    private Vector2 ComputeClampedZoomCenter(float zoomFactor)
+    private static Vector2 ComputeClampedZoomCenter(Vector2 center, Vector2 half, Rect2 viewport, float overhang)
     {
-        Vector2 restCenter = GetRestVisualPosition();
-        if (!IsInsideTree())
-        {
-            return restCenter;
-        }
-
-        Rect2 visibleRect = GetCanvasTransform().AffineInverse() * GetViewportRect();
-        Vector2 halfZoomed = Size * (zoomFactor * 0.5f);
-        Vector2 globalCenter = GlobalPosition + restCenter;
-
-        const float sideMargin = 14f;
-        const float topBarSafeMargin = 78f;
-        float clampedX = Mathf.Clamp(
-            globalCenter.X,
-            visibleRect.Position.X + halfZoomed.X + sideMargin,
-            Mathf.Max(visibleRect.Position.X + halfZoomed.X + sideMargin, visibleRect.End.X - halfZoomed.X - sideMargin));
-        float clampedY = Mathf.Clamp(
-            globalCenter.Y,
-            visibleRect.Position.Y + halfZoomed.Y + topBarSafeMargin,
-            Mathf.Max(visibleRect.Position.Y + halfZoomed.Y + topBarSafeMargin, visibleRect.End.Y - halfZoomed.Y - sideMargin));
-
-        return restCenter + new Vector2(clampedX - globalCenter.X, clampedY - globalCenter.Y);
+        Vector2 min = viewport.Position + half + new Vector2(HudCardScale.HoverMargin, HudCardScale.TopBarClearance);
+        Vector2 max = viewport.End - half - Vector2.One * HudCardScale.HoverMargin;
+        // Include the frame and top badge when space permits, without pushing the face off the bottom.
+        min.Y += Mathf.Min(overhang, Mathf.Max(0f, max.Y - min.Y));
+        return center.Clamp(min, max.Max(min));
     }
 
     private static void SetMouseIgnoreRecursive(Node root)

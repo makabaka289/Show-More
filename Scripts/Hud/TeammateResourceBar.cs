@@ -720,16 +720,12 @@ public sealed partial class TeammateResourceBar : HBoxContainer
                 return;
             }
 
-            NHoverTipSet? tipSet = NHoverTipSet.CreateAndShow(holder, potion.HoverTips, HoverTipAlignment.None);
-            if (tipSet != null)
-            {
-                float stripRightX = GodotObject.IsInstanceValid(_potionContainer)
-                    ? _potionContainer.GlobalPosition.X + _potionContainer.Size.X
-                    : holder.GlobalPosition.X + holder.Size.X;
-                float anchorWidth = Math.Max(holder.Size.X, stripRightX - holder.GlobalPosition.X) + 8f;
-                Rect2 holderRect = new(holder.GlobalPosition, new Vector2(anchorWidth, holder.Size.Y));
-                tipSet.SetAlignment(holderRect, HoverTipAlignment.Right);
-            }
+            float stripRightX = GodotObject.IsInstanceValid(_potionContainer)
+                ? _potionContainer.GlobalPosition.X + _potionContainer.Size.X
+                : holder.GlobalPosition.X + holder.Size.X;
+            float anchorWidth = Math.Max(holder.Size.X, stripRightX - holder.GlobalPosition.X) + 8f;
+            Rect2 holderRect = new(holder.GlobalPosition, new Vector2(anchorWidth, holder.Size.Y));
+            HudHoverTips.Show(holder, potion.HoverTips, holderRect, HoverTipAlignment.Right);
         }
 
         void OnExit()

@@ -5,13 +5,22 @@ using MegaCrit.Sts2.Core.Models;
 
 namespace CardReminder.Scripts;
 
-internal sealed class ReminderRuleEngine(params IReminderRule[] rules)
+internal sealed partial class ReminderRuleEngine(params IReminderRule[] rules)
 {
     public static ReminderRuleEngine Default { get; } = new(
         new TriggerScopeRule(),
         new PlayabilityRule(),
         new SynergyRelevanceRule(),
-        new SynergyRedundancyRule());
+        new SynergyRedundancyRule(),
+        new HandComboRule());
+
+    private Predicate<DebuffInfo>[] GetFilters(ReminderEvaluationContext context)
+        => rules.Select(rule => rule.CreateDebuffFilter(context)).OfType<Predicate<DebuffInfo>>().ToArray();
+
+    private static bool CanCooperate(Player player)
+        => player.Creature.IsAlive && !MultiplayerPlayerInfo.IsPlayerDisconnected(player)
+            && !CombatManager.Instance.IsPlayerReadyToEndTurn(player)
+            && player.PlayerCombatState is { Hand.IsEmpty: false };
 
     public bool AllowsTrigger(PlayedCardFacts? playedCard, ReminderTriggerScope triggerScope)
         => rules.All(rule => rule.AllowsTrigger(playedCard, triggerScope));
@@ -23,9 +32,10 @@ internal sealed class ReminderRuleEngine(params IReminderRule[] rules)
         bool onlyPlayable,
         CardModel? playedCard = null,
         ReminderTriggerScope triggerScope = ReminderTriggerScope.All,
-        PlayedCardFacts? precomputedPlayedCard = null)
+        PlayedCardFacts? precomputedPlayedCard = null,
+        CombatSynergyContext? precomputedContext = null)
     {
-        CombatSynergyContext combatContext = CardDebuffInspector.ResolveCombatContext(combatState);
+        CombatSynergyContext combatContext = precomputedContext ?? CardDebuffInspector.ResolveCombatContext(combatState);
         PlayedCardFacts? playedFacts = precomputedPlayedCard ?? CardDebuffInspector.BuildPlayedCardFacts(playedCard, combatContext);
 
         var results = new List<TeammateDebuffSummary>();
@@ -43,16 +53,11 @@ internal sealed class ReminderRuleEngine(params IReminderRule[] rules)
         }
 
         var evalContext = new ReminderEvaluationContext(localPlayer, playedFacts, enemyScope, combatContext);
-        var debuffFilters = rules.Select(rule => rule.CreateDebuffFilter(evalContext))
-            .OfType<Predicate<DebuffInfo>>()
-            .ToArray();
+        var debuffFilters = GetFilters(evalContext);
 
         foreach (Player teammate in combatState.Players)
         {
-            if (teammate == localPlayer || !teammate.Creature.IsAlive
-                || MultiplayerPlayerInfo.IsPlayerDisconnected(teammate)
-                || CombatManager.Instance.IsPlayerReadyToEndTurn(teammate)
-                || teammate.PlayerCombatState is not { } pcs || pcs.Hand.IsEmpty)
+            if (teammate == localPlayer || !CanCooperate(teammate) || teammate.PlayerCombatState is not { } pcs)
             {
                 continue;
             }
