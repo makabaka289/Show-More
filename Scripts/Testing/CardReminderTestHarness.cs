@@ -8,6 +8,7 @@ using System.Text.Json;
 using System.Threading.Tasks;
 using Godot;
 using MegaCrit.Sts2.Core.Combat;
+using MegaCrit.Sts2.Core.Commands;
 using MegaCrit.Sts2.Core.Context;
 using MegaCrit.Sts2.Core.DevConsole;
 using MegaCrit.Sts2.Core.Entities.Cards;
@@ -16,9 +17,12 @@ using MegaCrit.Sts2.Core.Entities.Multiplayer;
 using MegaCrit.Sts2.Core.Entities.Players;
 using MegaCrit.Sts2.Core.GameActions;
 using MegaCrit.Sts2.Core.Helpers;
+using MegaCrit.Sts2.Core.Hooks;
 using MegaCrit.Sts2.Core.Localization;
+using MegaCrit.Sts2.Core.Localization.DynamicVars;
 using MegaCrit.Sts2.Core.Models;
 using MegaCrit.Sts2.Core.Models.Powers;
+using MegaCrit.Sts2.Core.MonsterMoves.Intents;
 using MegaCrit.Sts2.Core.Multiplayer.Game.Lobby;
 using MegaCrit.Sts2.Core.Nodes;
 using MegaCrit.Sts2.Core.Nodes.Cards;
@@ -78,6 +82,14 @@ public sealed partial class CardReminderTestHarness : Node
     private int _lastProcessedClientCmd;
     private int _clientPlaySelfRetrySeq;
     private int _clientPlaySelfRetries;
+    private readonly List<ulong> _comboPingSenders = [];
+    private readonly List<ulong> _markSenders = [];
+    private ulong _markReadDeadline;
+    private ManualMarkOverlay? _wrongEnemyWatch;
+    private bool _wrongEnemyCompleted;
+    private ManualMarkOverlay? _handoffWatch;
+    private bool _unexpectedHandoff;
+    private readonly ComboPingService _clientPings = new();
     private double _clientPollAccum;
     private double _goldSampleAccum;
     private string _currentPhase = "startup";
@@ -136,6 +148,22 @@ public sealed partial class CardReminderTestHarness : Node
         Entry.Logger.Info($"[TestHarness] Enabled (role={(isHost ? "host" : "client")}, players={expectedPlayers}, out={outputDir})");
     }
 
+    public override void _Ready()
+    {
+        RunEventHub.ComboPingReceived += TrackComboPing;
+        RunEventHub.ManualMarkReceived += TrackMark;
+    }
+
+    public override void _ExitTree()
+    {
+        RunEventHub.ComboPingReceived -= TrackComboPing;
+        RunEventHub.ManualMarkReceived -= TrackMark;
+        base._ExitTree();
+    }
+
+    private void TrackComboPing(ulong sender, byte[] _) => _comboPingSenders.Add(sender);
+    private void TrackMark(ulong sender, byte[] _) => _markSenders.Add(sender);
+
     public override void _Process(double delta)
     {
         if (_finished)
@@ -148,6 +176,17 @@ public sealed partial class CardReminderTestHarness : Node
             TryAutoEmbarkLobby();
         }
 
+        if (_wrongEnemyWatch is { CompletedSteps: > 0 }) _wrongEnemyCompleted = true;
+        if (_handoffWatch is { HandoffActive: true }) _unexpectedHandoff = true;
+
+        if (!_suiteStarted && IsRunHudReady())
+        {
+            _suiteStarted = true;
+            // Only TC-49 may consume the one-time guide. Leave every test account's settings untouched.
+            MarkOverlay?.ReloadGuideStateForTest(seen: true);
+            if (_isHost) TaskHelper.RunSafely(RunHostSuiteAsync());
+        }
+
         if (_isHost)
         {
             _goldSampleAccum += delta;
@@ -155,12 +194,6 @@ public sealed partial class CardReminderTestHarness : Node
             {
                 _goldSampleAccum = 0.0;
                 SampleTeammateGoldIconPosition();
-            }
-
-            if (!_suiteStarted && IsRunHudReady())
-            {
-                _suiteStarted = true;
-                TaskHelper.RunSafely(RunHostSuiteAsync());
             }
         }
         else
@@ -232,7 +265,7 @@ public sealed partial class CardReminderTestHarness : Node
 
         try
         {
-            Entry.Logger.Info($"[TestHarness] Starting automated {_expectedPlayers}P regression suite (TC-01 ~ TC-35)...");
+            Entry.Logger.Info($"[TestHarness] Starting automated {_expectedPlayers}P regression suite (TC-01 ~ TC-39, TC-41 ~ TC-67)...");
             // Establish the documented baseline in memory. Persistence checks restore the file separately.
             UseDefault(GetToggleBinding("show_gold_potions"));
             UseDefault(GetToggleBinding("show_teammate_cards"));
@@ -241,8 +274,10 @@ public sealed partial class CardReminderTestHarness : Node
             UseDefault(GetToggleBinding("hover_zoom"));
             UseDefault(GetHoverDelaySlider().Binding);
             UseDefault(GetToggleBinding("show_combo_preview"));
+            UseDefault(GetChoiceBinding("combo_preview_style"));
             UseDefault(GetToggleBinding("intercept_first_play"));
             UseDefault(GetToggleBinding("only_playable_debuffs"));
+            UseDefault(GetToggleBinding("important_only"));
             UseDefault(GetChoiceBinding("trigger_scope"));
 
             _currentPhase = "initial_room";
@@ -290,6 +325,7 @@ public sealed partial class CardReminderTestHarness : Node
             {
                 RecordResult("TC-04", "敌方卡牌异常纯图标无汉字", false, "Failed to enter MONSTER combat room within timeout.");
                 RecordResult("TC-05", "卡牌 Debuff 竖直排列", false, "Skipped: combat did not start.");
+                RecordResult("TC-37", DualBadgeCase, false, "Skipped: combat did not start.");
                 RecordResult("TC-07", "非阻塞提醒与回合去重", false, "Skipped: combat did not start.");
                 RecordResult("TC-09", "手牌悬停延迟与取消", false, "Skipped: combat did not start.");
                 RecordResult("TC-10", "游戏语言与英文回退", false, "Skipped: combat did not start.");
@@ -314,6 +350,7 @@ public sealed partial class CardReminderTestHarness : Node
                 _currentPhase = "combat_afflictions";
                 await SendClientCommandAsync("CMD:card SHOCKWAVE");
                 await DelaySeconds(0.6);
+                await RunTc37DualBadgesAsync();
 
                 Player? teammate = GetTeammatePlayer();
                 int handCount = teammate?.PlayerCombatState?.Hand.Cards.Count ?? 0;
@@ -429,10 +466,24 @@ public sealed partial class CardReminderTestHarness : Node
 
             _currentPhase = "ally_block";
             await RunTc25AllyBlockAsync();
+            _currentPhase = "body_slam_damage";
+            await RunTc52BodySlamDamageAsync();
             _currentPhase = "direct_power_sources";
             await RunTc26DirectPowerSourcesAsync();
             _currentPhase = "exhaust_discount";
             await RunTc27ExhaustDiscountAsync();
+
+            _currentPhase = "manual_marks";
+            await RunManualMarksAsync();
+
+            _currentPhase = "enemy_marks";
+            await RunEnemyMarksAsync();
+            _currentPhase = "live_targets";
+            await RunTc54LiveTargetsAsync();
+            _currentPhase = "block_benefit";
+            await RunTc58BlockBenefitAsync();
+            _currentPhase = "decisive_combos";
+            await RunDecisiveCombosAsync();
 
             // TC-06: Evaluate gold icon X drift across all scenes & transitions
             RunTc06GoldDriftCheck();
@@ -634,6 +685,50 @@ public sealed partial class CardReminderTestHarness : Node
             $"slots={slots.Count}, afflictedCards={afflictedCardsSeen}, totalBadges={totalBadges}, iconBadges={iconBadges}, labels={textLabelsFound}, nullTextures={nullTexturesFound}, falseAfflictionReminders={afflictionReminders}");
     }
 
+    private const string DualBadgeCase = "无跟踪时易伤与虚弱双角标";
+
+    private static Texture2D?[] BadgeTextures(TeammateCardSlot slot)
+        => slot.GetNodeOrNull<Control>("VisualRoot/DebuffBadgeColumn") is { Visible: true } column
+            ? FindAllNodesOfType<TextureRect>(column).Where(icon => icon.IsVisibleInTree()).Select(icon => icon.Texture).ToArray()
+            : [];
+
+    private async Task RunTc37DualBadgesAsync()
+    {
+        var slots = VisibleRemoteSlots("SHOCKWAVE");
+        var vulnerable = DebuffVisualCatalog.ResolvePowerIcon(ModelDb.Power<VulnerablePower>(), null);
+        var weak = DebuffVisualCatalog.ResolvePowerIcon(ModelDb.Power<WeakPower>(), null);
+        bool official = vulnerable != null && weak != null && !ReferenceEquals(vulnerable, weak)
+            && !ReferenceEquals(vulnerable, DebuffVisualCatalog.ResolveMissingDebuffIcon())
+            && !ReferenceEquals(weak, DebuffVisualCatalog.ResolveMissingDebuffIcon());
+        bool Dual(IEnumerable<Texture2D?> icons) => icons.SequenceEqual([vulnerable, weak]);
+        bool live = slots.Length == _expectedPlayers - 1 && slots.All(slot =>
+            slot.CardModel is { } card && !CardDebuffInspector.ResolveCombatContext(card.CombatState).AnyPlayerHasTracking
+            && Dual(BadgeTextures(slot))
+            && CardDebuffInspector.AnalyzeCard(card, default(CombatSynergyContext)).Debuffs
+                .Select(d => d.PowerId).SequenceEqual([SynergyCatalog.VulnerablePowerId]));
+        CardDebuffAnalysis? Hand(string entry) => ModelDb.AllCards.FirstOrDefault(c => c.Id.Entry == entry) is { } model
+            ? CardDebuffInspector.AnalyzeHandCard(model, default) : null;
+        string[] peers = ["UPPERCUT", "COMET", "FALLING_STAR"];
+        var failures = peers.Where(entry => Hand(entry) is not { } hand || !Dual(hand.Debuffs.Select(d => d.Icon)));
+        string[] missing = failures.ToArray();
+        bool consumerExcluded = Hand("DEBILITATE") is { HasAnyDebuff: false };
+        if (slots.FirstOrDefault() is { } shockwave)
+        {
+            try
+            {
+                shockwave.EmitSignal(Control.SignalName.MouseEntered);
+                await DelaySeconds(0.8);
+                await CaptureScreenshotAsync("30_shockwave_badges.png");
+            }
+            finally
+            {
+                shockwave.ForceClearHover();
+            }
+        }
+        RecordResult("TC-37", DualBadgeCase, official && live && missing.Length == 0 && consumerExcluded,
+            $"official={official}, live={live}, slots={slots.Length}, missing=[{string.Join(",", missing)}], consumerExcluded={consumerExcluded}");
+    }
+
     private void RunTc05VerticalDebuffLayoutCheck()
     {
         TeammateCardTray? tray = GetTeammateCardTray();
@@ -646,6 +741,7 @@ public sealed partial class CardReminderTestHarness : Node
 
         List<TeammateCardSlot> slots = row.GetChildren().OfType<TeammateCardSlot>().ToList();
         bool foundMultiBadge = false;
+        bool shockwaveWithAffliction = false;
         bool allVertical = true;
         var details = new List<string>();
 
@@ -665,6 +761,10 @@ public sealed partial class CardReminderTestHarness : Node
             }
 
             List<Control> badges = vbox.GetChildren().OfType<Control>().ToList();
+            if (slot.CardModel?.Id.Entry == "SHOCKWAVE" && slot.CardModel.Affliction != null)
+            {
+                shockwaveWithAffliction = badges.Count == 3 && BadgeTextures(slot).Length == 3;
+            }
             if (badges.Count < 2)
             {
                 continue;
@@ -685,12 +785,12 @@ public sealed partial class CardReminderTestHarness : Node
             }
         }
 
-        bool passed = foundMultiBadge && allVertical;
+        bool passed = foundMultiBadge && allVertical && shockwaveWithAffliction;
         RecordResult(
             "TC-05",
             "卡牌 Debuff 竖直排列",
             passed,
-            $"foundMultiDebuffCard={foundMultiBadge}, allVertical={allVertical}, pairs=[{string.Join("; ", details)}]");
+            $"foundMultiDebuffCard={foundMultiBadge}, allVertical={allVertical}, shockwaveWithAffliction={shockwaveWithAffliction}, pairs=[{string.Join("; ", details)}]");
     }
 
     private async Task RunTc07PlayCardReminderCheckAsync()
@@ -736,6 +836,9 @@ public sealed partial class CardReminderTestHarness : Node
         bool iconOnlyPills = effectPills.Count > 0
             && effectPills.All(p => FindAllNodesOfType<Label>(p).Count == 0
                 && FindAllNodesOfType<TextureRect>(p).Any(t => t.Texture != null));
+        bool important = CardReminderSettings.ImportantRemindersOnly && passiveHint && effectPills.Count == 1
+            && hint != null && FindNodeByName(hint, "MissedCardTitle") is Label { Text.Length: > 0 }
+            && FindNodeByName(hint, "MissedBenefit") is Label { Text.Length: > 0 };
         await CaptureScreenshotAsync("04_play_card_reminder.png");
 
         ReminderCoordinator.Instance.DismissActive();
@@ -748,6 +851,24 @@ public sealed partial class CardReminderTestHarness : Node
         RecordResult("TC-07", "非阻塞提醒与回合去重",
             firstPlayAllowed && passiveHint && nameVisible && noHeaderTitle && iconOnlyPills && secondPlayAllowed && duplicateSuppressed,
             $"firstPlayAllowed={firstPlayAllowed}, passive={passiveHint}, nameVisible={nameVisible}, noHeaderTitle={noHeaderTitle}, iconOnlyPills={iconOnlyPills}(count={effectPills.Count}), secondPlayAllowed={secondPlayAllowed}, duplicateSuppressed={duplicateSuppressed}");
+        var binding = GetToggleBinding("important_only");
+        CardReminderSettings.SettingsArea? area = null;
+        void RecordArea(CardReminderSettings.SettingsArea update) => area = update;
+        CardReminderSettings.SettingsAreaChanged += RecordArea;
+        try
+        {
+            binding.Write(false);
+            bool off = !CardReminderSettings.ImportantRemindersOnly && area == CardReminderSettings.SettingsArea.Reminder;
+            binding.Write(((IDefaultModSettingsValueBinding<bool>)binding).CreateDefaultValue());
+            bool restored = CardReminderSettings.ImportantRemindersOnly;
+            RecordResult("TC-59", "高收益轻提示与独立设置", important && off && restored,
+                $"single={important}, off={off}, restored={restored}, notified={area}");
+        }
+        finally
+        {
+            CardReminderSettings.SettingsAreaChanged -= RecordArea;
+            binding.Write(true);
+        }
     }
 
     // Derive the expected size from the actual render target, independently of the HUD transform.
@@ -1026,7 +1147,8 @@ public sealed partial class CardReminderTestHarness : Node
             && pageEditableOnHost
             && ritsuRowVisibleInSettings
             && submenuOpened
-            && expectedEntries == 10
+            && expectedEntries == 12
+            && page.Sections.SelectMany(section => section.Entries).Any(e => e.Id == "important_only")
             && matchedEntries == expectedEntries
             && enabledInteractiveControls >= 6
             && trayVisibleBefore
@@ -1107,6 +1229,19 @@ public sealed partial class CardReminderTestHarness : Node
             ownCardsBinding.Write(false);
             await DelaySeconds(0.35);
             bool handsRestored = remoteTray.Visible && !localTray.Visible;
+            // Multiple combat notifications must not reset a fade already in progress.
+            teammateCardsBinding.Write(false);
+            await DelaySeconds(0.10);
+            teammateCardsBinding.Write(false);
+            await DelaySeconds(0.10);
+            teammateCardsBinding.Write(false);
+            await DelaySeconds(0.15);
+            bool settledOnce = !remoteTray.Visible && remoteTray.ActiveSlots.Count == 0;
+            teammateCardsBinding.Write(true);
+            await DelaySeconds(0.35);
+            bool visibleAgain = remoteTray.Visible && remoteTray.ActiveSlots.Count > 0;
+            RecordResult("TC-64", "重复刷新不会重启托盘淡出", settledOnce && visibleAgain,
+                $"hiddenAfter350ms={settledOnce}, restored={visibleAgain}");
 
             // 3. CardScale live resize + boundary clamp + JSON persistence
             TeammateCardSlot? sampleSlot = FindNodeOfType<TeammateCardSlot>(remoteTray);
@@ -1307,11 +1442,26 @@ public sealed partial class CardReminderTestHarness : Node
 
             // 4. trigger_scope = "all" triggers on Defend (Skill -> YOGA Stretch)
             triggerScopeBinding.Write("all");
+            var important = GetToggleBinding("important_only");
+            important.Write(false);
+            important.Save();
             ReminderCoordinator.Instance.ResetTurn();
             CardModel? defend3 = NextCard("DEFEND_IRONCLAD");
             bool defend3Played = defend3?.TryManualPlay(null) == true;
             await DelaySeconds(0.25);
             bool skillTriggeredInAllMode = defend3Played && ReminderCoordinator.Instance.IsShowing;
+            var fullToast = FindNodeOfType<PlayCardDebuffReminder>(NGame.Instance!);
+            bool full = skillTriggeredInAllMode && fullToast != null
+                && FindNodeByName(fullToast, "MissedBenefit") == null
+                && FindAllNodesOfType<PanelContainer>(fullToast).Any(p => p.HasMeta("power_id"))
+                && fullToast.MouseFilter == Control.MouseFilterEnum.Ignore && !fullToast.IsProcessingInput();
+            bool savedMode = JsonSerializer.Deserialize<CardReminderConfig>(File.ReadAllBytes(settingsPath),
+                new JsonSerializerOptions { PropertyNameCaseInsensitive = true })?.ImportantRemindersOnly == false;
+            await CaptureScreenshotAsync("81_full_passive.png");
+            important.Write(true);
+            bool removedOnChange = !ReminderCoordinator.Instance.IsShowing;
+            RecordResult("TC-65", "完整图标轻提示可恢复并即时切换", full && savedMode && removedOnChange,
+                $"full={full}, persisted={savedMode}, immediateClear={removedOnChange}");
             ReminderCoordinator.Instance.DismissActive();
 
             // Ensemble makes other players' next cards free, including other clients' energy sinks.
@@ -1387,6 +1537,12 @@ public sealed partial class CardReminderTestHarness : Node
         }
     }
 
+    private static bool HasEnergyIcon(string expected)
+        => NRun.Instance?.GlobalUi is { } ui && FindNodeOfType<HandComboPreview>(ui) is { } panel
+            && FindAllNodesOfType<TextureRect>(panel).Any(icon => icon.Name == "ComboEffectIcon"
+                && icon.IsVisibleInTree() && icon.Texture != null && icon.GetChildren().OfType<Label>()
+                    .Any(label => label.IsVisibleInTree() && label.Text == expected));
+
     private async Task RunTc19EnergyPreviewAsync(Player local, Player[] remotes)
     {
         // TC-15 left every teammate with no energy and an otherwise playable Enrapture.
@@ -1411,9 +1567,10 @@ public sealed partial class CardReminderTestHarness : Node
                 tracker.OnLocalCardHovered(gift);
                 await DelaySeconds(0.8);
                 var suggestions = ReminderRuleEngine.Default.CollectHandCombos(gift);
-                rendered = PreviewVisible() && suggestions.Count > 0
+                rendered = PreviewVisible() && suggestions.Count > 0 && HasEnergyIcon("+2")
                     && suggestions.All(m => m.EnergyGap > 0 && m.EnergyGift >= m.EnergyGap)
                     && suggestions.DistinctBy(m => (m.Teammate.NetId, m.EnergyGap)).Count() == suggestions.Count;
+                _tc55TeammateSecond = rendered && CheckTc55Icons(suggestions, teammateFirst: false);
                 await CaptureScreenshotAsync("14_energy_preview.png");
             }
 
@@ -1444,6 +1601,10 @@ public sealed partial class CardReminderTestHarness : Node
             RecordResult("TC-28", "关闭放大时的双向预览延迟", false, "Combat state unavailable in 2nd combat.");
             RecordResult("TC-29", "无配合时关键词提示不让位", false, "Combat state unavailable in 2nd combat.");
             RecordResult("TC-30", "悬停按视口高度自适应放大", false, "Combat state unavailable in 2nd combat.");
+            RecordResult("TC-36", PreviewStyleCase, false, "Combat state unavailable in 2nd combat.");
+            RecordResult("TC-55", CharacterIconCase, false, "Combat state unavailable in 2nd combat.");
+            RecordResult("TC-38", PingCase, false, "Combat state unavailable in 2nd combat.");
+            RecordResult("TC-39", ClientPingCase, false, "Combat state unavailable in 2nd combat.");
             RecordMissingHoverTransitionCases("Combat state unavailable in 2nd combat.");
             return;
         }
@@ -1499,6 +1660,17 @@ public sealed partial class CardReminderTestHarness : Node
             await SendClientCommandAsync("PLAY_SELF:DEFEND_SILENT");
             await DelaySeconds(0.2);
         }
+        // A seven-card Silent opener can have only one Defend. Reserve all five
+        // test slots even in that case, without changing anyone's deck.
+        int LargestRemoteHand() => combat.Players.Where(p => p != localPlayer)
+            .Max(p => p.PlayerCombatState?.Hand.Cards.Count ?? 0);
+        for (int trim = 0; trim < 2 && LargestRemoteHand() > 5; trim++)
+        {
+            int before = LargestRemoteHand();
+            await SendClientCommandAsync("CMD:remove_card STRIKE_SILENT Hand");
+            if (!await WaitUntilAsync(() => LargestRemoteHand() < before && RunManager.Instance?.ActionExecutor.IsRunning == false, 3))
+                throw new TimeoutException("Could not reserve all five TC-16 hand slots.");
+        }
         await SendClientCommandAsync("CMD:card DEADLY_POISON");
         await SendClientCommandAsync("CMD:card NEUTRALIZE");
         await SendClientCommandAsync("CMD:card CONCOCT");
@@ -1525,7 +1697,13 @@ public sealed partial class CardReminderTestHarness : Node
         bool concoctHasBadgeOnCard = GetSlotBadgeCount("CONCOCT") == 1;
         bool enraptureHasTwoBadgesOnCard = GetSlotBadgeCount("ENRAPTURE") == 2;
         bool oneForAllHasBadgeOnCard = GetSlotBadgeCount("ONE_FOR_ALL") == 1;
-        bool weakHiddenBeforeTracking = FindTeammateSlot("NEUTRALIZE") != null && GetSlotBadgeCount("NEUTRALIZE") == 0;
+        Texture2D? weakIcon = DebuffVisualCatalog.ResolvePowerIcon(ModelDb.Power<WeakPower>(), null);
+        bool WeakBadgeWithFrame(bool visible) => weakIcon != null
+            && FindTeammateSlot("NEUTRALIZE") is { } slot && GetSlotBadgeCount("NEUTRALIZE") == 1
+            && BadgeTextures(slot).SequenceEqual([weakIcon])
+            && slot.GetNodeOrNull<Control>("VisualRoot/DebuffHighlightFrame")?.Visible == visible;
+        bool weakInactiveBeforeTracking = WeakBadgeWithFrame(false)
+            && CardDebuffInspector.AnalyzeCard(FindTeammateSlot("NEUTRALIZE")?.CardModel).Debuffs.Count == 0;
 
         Creature? enemy = combat.HittableEnemies.Where(e => e.IsAlive).OrderByDescending(e => e.CurrentHp).FirstOrDefault();
         CardModel? strike = localPlayer.PlayerCombatState.Hand.Cards.FirstOrDefault(c => c.Id.Entry == "STRIKE_IRONCLAD");
@@ -1568,7 +1746,7 @@ public sealed partial class CardReminderTestHarness : Node
         bool trackingApplied = await WaitUntilAsync(
             () => teammate.Creature.Powers.Any(p => p is TrackingPower { Amount: > 0 }),
             timeoutSec: 3.0);
-        bool weakBadgeLitAfterTracking = await WaitUntilAsync(() => GetSlotBadgeCount("NEUTRALIZE") == 1, timeoutSec: 2.0);
+        bool weakBadgeLitAfterTracking = await WaitUntilAsync(() => WeakBadgeWithFrame(true), timeoutSec: 2.0);
         await DelaySeconds(0.4);
         await CaptureScreenshotAsync("10_synergy_cards_and_tracking.png");
 
@@ -1592,7 +1770,7 @@ public sealed partial class CardReminderTestHarness : Node
             && concoctHasBadgeOnCard
             && enraptureHasTwoBadgesOnCard
             && oneForAllHasBadgeOnCard
-            && weakHiddenBeforeTracking
+            && weakInactiveBeforeTracking
             && noRegularPoisonReminder
             && concoctRemindsOnAttack
             && oneForAllZeroCostOnly
@@ -1604,7 +1782,7 @@ public sealed partial class CardReminderTestHarness : Node
             "TC-16",
             "通用协同提醒与跟踪虚弱联动",
             passed,
-            $"allNine={allNineResolve}, concoctPoisonIcon={concoctUsesPoisonIcon}, enrapture2={enraptureHasTwoEffects}/{enraptureHasTwoBadgesOnCard}, regularPoisonOff=({regularPoisonHiddenOnCard},{noRegularPoisonReminder}), concoct=({concoctHasBadgeOnCard},{concoctRemindsOnAttack}), oneForAll=({oneForAllHasBadgeOnCard},{oneForAllZeroCostOnly}), enraptureSplit={enraptureSplit}, weakTracking=({weakHiddenBeforeTracking},{weakSuppressedBeforeTracking}->{weakActiveAfterTracking})");
+            $"allNine={allNineResolve}, concoctPoisonIcon={concoctUsesPoisonIcon}, enrapture2={enraptureHasTwoEffects}/{enraptureHasTwoBadgesOnCard}, regularPoisonOff=({regularPoisonHiddenOnCard},{noRegularPoisonReminder}), concoct=({concoctHasBadgeOnCard},{concoctRemindsOnAttack}), oneForAll=({oneForAllHasBadgeOnCard},{oneForAllZeroCostOnly}), enraptureSplit={enraptureSplit}, weakTracking=({weakInactiveBeforeTracking},{weakSuppressedBeforeTracking}->{weakActiveAfterTracking})");
     }
 
     private async Task RunTc17CardChangesAsync()
@@ -1731,6 +1909,33 @@ public sealed partial class CardReminderTestHarness : Node
             && HasHighlight(slot, localRole == ComboRole.First ? ComboRole.Second : ComboRole.First);
     }
 
+    private const string ContrastCase = "四人局区分普通牌和配合牌并还原亮度";
+
+    private bool CheckTc53Contrast(bool preview)
+    {
+        // Each peer holds both cards in TC-18. Sample the actual Godot nodes and leave
+        // highlight alpha out of the comparison because the game's pulse animates it.
+        bool fullParty = _expectedPlayers == 4;
+        var ordinary = VisibleRemoteSlots("DEADLY_POISON");
+        var linked = VisibleRemoteSlots("ONE_FOR_ALL");
+        bool normalOk = ordinary.All(slot =>
+        {
+            if (FindNodeOfType<NCard>(slot) is not { CardHighlight: { } glow } card) return false;
+            float intensity = glow.Modulate.G / NCardHighlight.playableColor.G;
+            return (fullParty ? intensity is > 0.15f and < 0.65f : Mathf.IsEqualApprox(intensity, 1f))
+                && (fullParty && preview ? card.Modulate.R is > 0.55f and < 0.9f : card.Modulate == Colors.White);
+        });
+        bool linkedOk = linked.All(slot =>
+            FindNodeOfType<NCard>(slot)?.Modulate == Colors.White
+            && slot.GetNodeOrNull<Control>("VisualRoot/DebuffBadgeColumn") is { Visible: true } icons
+            && icons.Modulate == Colors.White && icons.SelfModulate == Colors.White
+            && slot.GetNodeOrNull<Control>("VisualRoot/DebuffHighlightFrame") is { Visible: true } frame
+            && (fullParty && preview ? frame.SelfModulate.A is > 0f and < 0.5f : frame.SelfModulate == Colors.White)
+            && HasHighlight(slot, ComboRole.First) == preview);
+        Entry.Logger.Info($"[TestHarness] TC-53 preview={preview}, ordinary={ordinary.Length}/{normalOk}, linked={linked.Length}/{linkedOk}");
+        return ordinary.Length == _expectedPlayers - 1 && linked.Length == _expectedPlayers - 1 && normalOk && linkedOk;
+    }
+
     private async Task RunTc18ComboPreviewAsync(CardModel? anger, TeammateCardSlot? oneForAllSlot)
     {
         const string caseName = "双向悬停配合预览与配合牌识别";
@@ -1742,6 +1947,11 @@ public sealed partial class CardReminderTestHarness : Node
             RecordResult("TC-18", caseName, false, missing);
             RecordResult("TC-21", "队友先出牌的双向联动高亮", false, missing);
             RecordResult("TC-28", "关闭放大时的双向预览延迟", false, missing);
+            RecordResult("TC-36", PreviewStyleCase, false, missing);
+            RecordResult("TC-55", CharacterIconCase, false, missing);
+            RecordResult("TC-38", PingCase, false, missing);
+            RecordResult("TC-39", ClientPingCase, false, missing);
+            RecordResult("TC-53", ContrastCase, false, missing);
             RecordMissingHoverTransitionCases(missing);
             return;
         }
@@ -1785,6 +1995,7 @@ public sealed partial class CardReminderTestHarness : Node
         }
 
         var checks = new List<bool>();
+        bool activeContrast = false;
         async Task<bool> ProbeHoverAsync(bool local, bool enabled)
         {
             bool correct;
@@ -1796,6 +2007,7 @@ public sealed partial class CardReminderTestHarness : Node
                 bool linked = enabled ? CheckLinkedPair(angerHolder, oneForAllSlot, ComboRole.Second) : HighlightsCleared();
                 if (enabled && local)
                 {
+                    activeContrast = CheckTc53Contrast(preview: true);
                     // Even with the text preview capped at three, include every eligible teammate card.
                     var slots = FindAllNodesOfType<TeammateCardSlot>(ui)
                         .Where(s => s.IsVisibleInTree() && !s.IsExiting).ToList();
@@ -1819,11 +2031,18 @@ public sealed partial class CardReminderTestHarness : Node
         }
 
         IModSettingsValueBinding<bool> binding = GetToggleBinding("show_combo_preview");
+        var style = GetChoiceBinding("combo_preview_style");
+        string originalStyle = style.Read();
         bool original = binding.Read();
         try
         {
             oneForAllSlot.ForceClearHover();
+            style.Write("details");
+            bool restingContrast = CheckTc53Contrast(preview: false);
             bool local = await ProbeHoverAsync(local: true, enabled: true);
+            bool restoredContrast = CheckTc53Contrast(preview: false);
+            RecordResult("TC-53", ContrastCase, restingContrast && activeContrast && restoredContrast,
+                $"{_expectedPlayers}P idle={restingContrast}, active={activeContrast}, restored={restoredContrast}");
             bool remote = await ProbeHoverAsync(local: false, enabled: true);
             binding.Write(false);
             bool localOff = await ProbeHoverAsync(local: true, enabled: false);
@@ -1833,15 +2052,526 @@ public sealed partial class CardReminderTestHarness : Node
                 $"icons=(fade={fade}, underworld={underworld}, imitation={imitation}), invalidConsumers=[{string.Join(",", invalidConsumers)}], local={local}, remote={remote}, localOff={localOff}, remoteOff={remoteOff}");
             RecordResult("TC-21", "队友先出牌的双向联动高亮", checks.Count == 8 && checks.All(ok => ok),
                 $"local, remote, localOff, remoteOff (hover/clear): {string.Join(", ", checks)}");
+            binding.Write(original);
+            await RunTc28PreviewDelayAsync(angerHolder, oneForAllSlot, HasExpectedCombo);
         }
         finally
         {
             oneForAllSlot.ForceClearHover();
             binding.Write(original);
+            style.Write(originalStyle);
         }
 
-        await RunTc28PreviewDelayAsync(angerHolder, oneForAllSlot, HasExpectedCombo);
+        await RunTc61ComboGuideAsync(angerHolder);
+        await RunTc36PreviewStyleAsync(angerHolder, oneForAllSlot, HasExpectedCombo);
         await RunTc31To33HoverTransitionsAsync(angerHolder, oneForAllSlot);
+        await RunTc38ComboPingAsync(anger, oneForAllSlot);
+        await RunTc39ClientPingsAsync(oneForAll);
+        await RunTc62ApproachAsync(angerHolder, anger);
+        if (ulong.TryParse(CommandLineHelper.GetValue("cardreminder-test-unsupported-peer"), out ulong peer))
+        {
+            await CheckLocalOnlyPreviewAsync(peer, angerHolder);
+        }
+    }
+
+    private async Task RunTc61ComboGuideAsync(NHandCardHolder holder)
+    {
+        const string name = "首次配合讲解颜色且只记一次";
+        if (NRun.Instance?.GlobalUi is not { } ui || FindNodeOfType<ComboOrderGuide>(ui) is not { } guide)
+        {
+            RecordResult("TC-61", name, false, "Missing combo guide.");
+            return;
+        }
+        var config = ModDataStore.For(Entry.ModId).Get<CardReminderConfig>("settings");
+        bool previous = config.ComboGuideSeen;
+        bool manualSeen = config.ManualMarkGuideSeen;
+        string path = GetGlobalSettingsFilePath();
+        var saved = File.ReadAllBytes(path);
+        try
+        {
+            config.ComboGuideSeen = false;
+            GetToggleBinding("show_combo_preview").Save();
+            guide.ReloadForTest(false);
+            holder.Call(NHandCardHolder.MethodName.OnFocus);
+            bool visible = await WaitUntilAsync(guide.IsVisibleInTree, 2);
+            await DelaySeconds(0.2);
+            var texts = CollectVisibleTexts(guide);
+            bool labels = new[] { "combo_guide_first", "combo_guide_second", "combo_guide_both" }
+                .All(key => texts.Contains(ShowMoreText.Get(key)));
+            bool passive = FindAllNodesOfType<Control>(guide).All(c => c.MouseFilter == Control.MouseFilterEnum.Ignore);
+            await CaptureScreenshotAsync("79_combo_guide.png");
+            bool seen = await WaitUntilAsync(() => CardReminderSettings.ComboGuideSeen, 2);
+            var disk = JsonSerializer.Deserialize<CardReminderConfig>(File.ReadAllBytes(path),
+                new JsonSerializerOptions { PropertyNameCaseInsensitive = true });
+            bool persisted = disk is { ComboGuideSeen: true } && disk.ManualMarkGuideSeen == manualSeen;
+            holder.Call(NHandCardHolder.MethodName.OnUnfocus);
+            bool hidden = await WaitUntilAsync(() => !guide.IsVisibleInTree(), 1.5);
+            guide.ReloadForTest(CardReminderSettings.ComboGuideSeen);
+            holder.Call(NHandCardHolder.MethodName.OnFocus);
+            await DelaySeconds(0.8);
+            bool once = !guide.IsVisibleInTree() && HandComboPreview.ActiveRoles != null;
+            RecordResult("TC-61", name, visible && labels && passive && seen && persisted && hidden && once,
+                $"visible={visible}, labels={labels}, passive={passive}, seen={seen}, saved={persisted}, hidden={hidden}, once={once}");
+        }
+        finally
+        {
+            holder.Call(NHandCardHolder.MethodName.OnUnfocus);
+            guide.ReloadForTest(true);
+            config.ComboGuideSeen = previous;
+            File.WriteAllBytes(path, saved);
+            await WaitUntilAsync(HighlightsCleared, 1.5);
+        }
+    }
+
+    private async Task RunTc62ApproachAsync(NHandCardHolder holder, CardModel anger)
+    {
+        const string name = "靠近建议时延时收起并单独高亮一对牌";
+        if (NRun.Instance?.GlobalUi is not { } ui || FindNodeOfType<HandComboPreview>(ui) is not { } panel)
+        {
+            RecordResult("TC-62", name, false, "Missing preview.");
+            return;
+        }
+        var viewport = panel.GetViewport();
+        void Move(Vector2 point) => viewport.PushInput(new InputEventMouseMotion { Position = point, GlobalPosition = point }, true);
+        Vector2 start = panel.GetGlobalTransformWithCanvas() * (panel.Size * new Vector2(0.23f, 0.5f));
+        Move(start);
+        holder.Call(NHandCardHolder.MethodName.OnFocus);
+        try
+        {
+            await DelaySeconds(0.8);
+            var rows = ReminderRuleEngine.Default.CollectHandCombos(anger);
+            int index = rows.ToList().FindIndex(c => c.First.Id.Entry == "ENRAPTURE" && RunEventHub.CanPing(c.Teammate.NetId));
+            var button = FindAllNodesOfType<Button>(panel).FirstOrDefault(b => b.Name == "ComboPingButton" && b.IsVisibleInTree()
+                && index >= 0 && FindAllNodesOfType<Label>(b.GetParent()).Any(l => l.Text.Contains(rows[index].First.Title)));
+            if (index < 0 || button == null)
+            {
+                RecordResult("TC-62", name, false, "Missing Enrapture row.");
+                return;
+            }
+            var combo = rows[index];
+            var point = button.GetGlobalTransformWithCanvas() * (button.Size * 0.5f);
+            var before = HandComboPreview.ActiveRoles;
+            bool all = before != null && rows.Count == 3 && rows.All(c => before[c.First] == ComboRole.First);
+            holder.Call(NHandCardHolder.MethodName.OnUnfocus);
+            for (int step = 1; step <= 5; ++step)
+            {
+                await DelaySeconds(0.2);
+                Move(start.Lerp(point, step / 5f));
+            }
+            await DelaySeconds(0.15);
+            bool reached = panel.IsVisibleInTree() && viewport.GuiGetHoveredControl() == button;
+            var active = HandComboPreview.ActiveRoles;
+            bool focused = active != null && active[combo.First] == ComboRole.First && active[anger] == ComboRole.Second
+                && rows.Where(c => c != combo).All(c => active[c.First] == ComboRole.None);
+            await CaptureScreenshotAsync("80_combo_focus.png");
+            Move(Vector2.One);
+            bool restored = HandComboPreview.ActiveRoles is { } restoredRoles && rows.All(c => restoredRoles[c.First] == ComboRole.First);
+            bool closed = await WaitUntilAsync(() => HighlightsCleared() && !panel.IsVisibleInTree(), 1.5);
+            RecordResult("TC-62", name, all && reached && focused && restored && closed,
+                $"all={all}, reachedAfter1s={reached}, pair={focused}, restored={restored}, closed={closed}");
+        }
+        finally
+        {
+            holder.Call(NHandCardHolder.MethodName.OnUnfocus);
+            Move(Vector2.One);
+        }
+    }
+
+    private async Task CheckLocalOnlyPreviewAsync(ulong peer, NHandCardHolder holder)
+    {
+        const string caseName = "不兼容队友保留本地预览且不可发送";
+        var slot = VisibleRemoteSlots("ONE_FOR_ALL").FirstOrDefault(s => s.CardModel?.Owner.NetId == peer);
+        if (slot?.CardModel is not { } card || holder.CardModel is not { } anger
+            || NRun.Instance?.GlobalUi is not { } ui || FindNodeOfType<HandComboPreview>(ui) is not { } preview)
+        {
+            RecordResult("TC-40", caseName, false, "Missing hand or preview.");
+            return;
+        }
+        try
+        {
+            slot.EmitSignal(Control.SignalName.MouseEntered);
+            await DelaySeconds(0.85);
+            bool local = preview.IsVisibleInTree() && CheckLinkedPair(holder, slot, ComboRole.Second)
+                && FindAllNodesOfType<Label>(preview).Any(l => l.Text.Contains(card.Title, StringComparison.Ordinal));
+            bool noButton = !FindAllNodesOfType<Button>(preview).Any(b => b.IsVisibleInTree());
+            bool blocked = !RunEventHub.CanPing(peer)
+                && ReminderRuleEngine.Default.FindHandCombo(card, anger) is { } pair
+                && !new ComboPingService().TrySend(pair);
+            await CaptureScreenshotAsync("35_combo_local_only.png");
+            var row = FindAllNodesOfType<TextureRect>(preview).FirstOrDefault(i => i.Name == "ComboEffectIcon" && i.IsVisibleInTree())
+                ?.GetParent() as HBoxContainer;
+            bool hover = false;
+            if (row != null && FindNodeOfType<ComboTargetOverlay>(preview) is { } targets)
+            {
+                slot.EmitSignal(Control.SignalName.MouseExited);
+                await DelaySeconds(0.15);
+                var point = row.GetGlobalTransformWithCanvas() * (row.Size * 0.5f);
+                var viewport = preview.GetViewport();
+                viewport.PushInput(new InputEventMouseMotion { Position = point, GlobalPosition = point }, true);
+                hover = await WaitUntilAsync(() => targets.DrawnTargets.Count > 0 && preview.IsVisibleInTree(), 1);
+                viewport.PushInput(new InputEventMouseMotion { Position = Vector2.One, GlobalPosition = Vector2.One }, true);
+                hover &= await WaitUntilAsync(() => HighlightsCleared() && !preview.IsVisibleInTree(), 1);
+            }
+            RecordResult("TC-40", caseName, local && noButton && blocked && hover,
+                $"peer={peer}, local={local}, noButton={noButton}, blocked={blocked}, hover={hover}");
+        }
+        finally
+        {
+            slot.ForceClearHover();
+        }
+    }
+
+    private const string PingCase = "点击建议后仅指定队友收到配合提醒";
+
+    private async Task RunTc38ComboPingAsync(CardModel anger, TeammateCardSlot slot)
+    {
+        if (slot.CardModel is not { } oneForAll || NRun.Instance?.GlobalUi is not { } ui
+            || FindNodeOfType<HandComboPreview>(ui) is not { } preview
+            || !await WaitUntilAsync(() => RunEventHub.CanPing(oneForAll.Owner.NetId), timeoutSec: 3))
+        {
+            RecordResult("TC-38", PingCase, false, "Missing ONE_FOR_ALL, preview or negotiated peer.");
+            return;
+        }
+
+        ulong target = oneForAll.Owner.NetId;
+        ulong host = RunManager.Instance.NetService.NetId;
+        var peers = RunManager.Instance.DebugOnlyGetState()!.Players.Select(p => p.NetId).Where(id => id != host).ToArray();
+        int round = anger.CombatState!.RoundNumber;
+
+        Task<bool> ClientsMatch(string phase) => CheckPingClientsAsync(peers, $"PING_CHECK:{phase}:{host}:{target}");
+
+        slot.ForceClearHover();
+        slot.EmitSignal(Control.SignalName.MouseEntered);
+        try
+        {
+            await DelaySeconds(0.8);
+            var button = FindAllNodesOfType<Button>(preview).FirstOrDefault(b =>
+                b.Name == "ComboPingButton" && b.IsVisibleInTree() && !b.Disabled);
+            if (button == null)
+            {
+                RecordResult("TC-38", PingCase, false, "Negotiated but missing clickable combo row.");
+                return;
+            }
+            bool quiet = await ClientsMatch("before");
+            slot.EmitSignal(Control.SignalName.MouseExited);
+            await DelaySeconds(0.15);
+            var viewport = preview.GetViewport();
+            if (!GodotObject.IsInstanceValid(button) || !button.IsVisibleInTree())
+            {
+                RecordResult("TC-38", PingCase, false, "Suggestion vanished before reaching the row.");
+                return;
+            }
+            Vector2 point = button.GetGlobalTransformWithCanvas() * (button.Size * 0.5f);
+            viewport.NotifyMouseEntered();
+            viewport.PushInput(new InputEventMouseMotion { Position = point, GlobalPosition = point }, true);
+            await DelaySeconds(0.8);
+            bool held = GodotObject.IsInstanceValid(button) && button.IsVisibleInTree()
+                && viewport.GuiGetHoveredControl() == button;
+            if (!held)
+            {
+                RecordResult("TC-38", PingCase, false, $"Preview closed or missed at {Fmt(point)}. Hovered={viewport.GuiGetHoveredControl()?.Name}.");
+                return;
+            }
+            // Trigger two clicks in quick succession. The receiver should count exactly one.
+            for (int i = 0; i < 2 && viewport.GuiGetHoveredControl() == button; i++)
+            {
+                foreach (bool pressed in new[] { true, false })
+                {
+                    viewport.PushInput(new InputEventMouseButton
+                    {
+                        ButtonIndex = MouseButton.Left, Pressed = pressed, Position = point, GlobalPosition = point
+                    }, true);
+                }
+            }
+            await DelaySeconds(0.35);
+            await CaptureScreenshotAsync("31_combo_ping_sender.png");
+            bool sent = GodotObject.IsInstanceValid(button) && button.Text == ShowMoreText.Get("combo_ping_sent");
+            bool received = await ClientsMatch("shown");
+            viewport.PushInput(new InputEventMouseMotion { Position = Vector2.One, GlobalPosition = Vector2.One }, true);
+            await DelaySeconds(3.6);
+            bool cleared = await ClientsMatch("expired");
+            bool noPlay = IsPlayPhase() && anger.CombatState?.RoundNumber == round
+                && anger.Owner.PlayerCombatState?.Hand.Cards.Contains(anger) == true
+                && oneForAll.Owner.PlayerCombatState?.Hand.Cards.Contains(oneForAll) == true;
+            RecordResult("TC-38", PingCase, quiet && held && sent && received && cleared && noPlay && _comboPingSenders.Count == 0,
+                $"target={target}, peers={peers.Length}, quiet={quiet}, held={held}, sent={sent}, receivedOnce={received}, expired={cleared}, noPlay={noPlay}, loopback={_comboPingSenders.Count}");
+        }
+        finally
+        {
+            slot.ForceClearHover();
+        }
+    }
+
+    // IPC selects the test action and reads observations. Only the mod's actual channel delivers a ping.
+    private async Task<bool> CheckPingClientsAsync(ulong[] peers, string instruction)
+    {
+        await SendClientCommandAsync(instruction);
+        var replies = peers.Select(id => File.ReadAllText(ClientAckPath(_clientCmdSeq, id))).ToArray();
+        Entry.Logger.Info($"[TestHarness] {instruction}: {string.Join(", ", replies)}");
+        return peers.Length == _expectedPlayers - 1 && replies.All(r => r == "OK");
+    }
+
+    private const string ClientPingCase = "客户端提醒主机与另一名客户端";
+
+    private async Task RunTc39ClientPingsAsync(CardModel oneForAll)
+    {
+        ulong host = RunManager.Instance.NetService.NetId;
+        ulong sender = oneForAll.Owner.NetId;
+        var peers = RunManager.Instance.DebugOnlyGetState()!.Players.Select(p => p.NetId).Where(id => id != host).ToArray();
+        int round = oneForAll.CombatState!.RoundNumber;
+
+        async Task<bool> CheckRoute(ulong target, string stage, string attack)
+        {
+            if (PingHandCard(target, attack) is not { } followUp)
+                return false;
+            _comboPingSenders.Clear();
+            await SendClientCommandAsync("PING_RESET");
+            bool sent = await CheckPingClientsAsync(peers, $"PING_SEND:{sender}:{target}:{attack}");
+            await DelaySeconds(0.5);
+            string check = $"PING_CHECK:{stage}:{sender}:{target}";
+            string hostResult = InspectComboPing(check, host);
+            bool clientsOk = await CheckPingClientsAsync(peers, check);
+            Entry.Logger.Info($"[TestHarness] TC-39 {stage} host={hostResult}");
+            // The previous target must be clear before we inspect it as a bystander on the next route.
+            if (sent) await DelaySeconds(3.5);
+            return sent && hostResult == "OK" && clientsOk && IsPlayPhase()
+                && oneForAll.CombatState?.RoundNumber == round
+                && oneForAll.Owner.PlayerCombatState?.Hand.Cards.Contains(oneForAll) == true
+                && followUp.Owner.PlayerCombatState?.Hand.Cards.Contains(followUp) == true;
+        }
+
+        // Every remote hand already has NEUTRALIZE, a zero-cost attack, from TC-16.
+        ulong other = peers.FirstOrDefault(id => id != sender && RunEventHub.CanPing(id));
+        bool relay = _expectedPlayers == 2 || (other != 0 && await CheckRoute(other, "relay", "NEUTRALIZE"));
+        bool direct = await CheckRoute(host, "direct", "ANGER");
+        RecordResult("TC-39", ClientPingCase, relay && direct,
+            $"sender={sender}, toHost={direct}, relayTarget={other}, relay={(_expectedPlayers == 2 ? "n/a" : relay.ToString())}");
+    }
+
+    private static CardModel? PingHandCard(ulong playerId, string entry)
+        => RunManager.Instance.DebugOnlyGetState()?.Players.FirstOrDefault(p => p.NetId == playerId)
+            ?.PlayerCombatState?.Hand.Cards.FirstOrDefault(c => c.Id.Entry == entry);
+
+    private string SendClientPing(string instruction, ulong localId)
+    {
+        string[] fields = instruction.Split(':');
+        if (localId != ulong.Parse(fields[1])) return "OK";
+        ulong target = ulong.Parse(fields[2]);
+        if (!RunEventHub.CanPing(target)) return $"No route to {target}";
+        if (LocalHandCard("ONE_FOR_ALL") is not { } first || PingHandCard(target, fields[3]) is not { } second
+            || ReminderRuleEngine.Default.FindHandCombo(first, second) is not { Reason: "combo_zero_cost" } combo)
+            return $"No valid pair with {fields[3]}";
+        return _clientPings.TrySend(combo) ? "OK" : $"Send to {target} failed";
+    }
+
+    private string InspectComboPing(string instruction, ulong localId)
+    {
+        string[] fields = instruction.Split(':');
+        ulong sender = ulong.Parse(fields[2]);
+        bool targeted = localId == ulong.Parse(fields[3]);
+        bool follow = fields[1] is "direct" or "relay";
+        bool shouldShow = targeted && (follow || fields[1] == "shown");
+        bool shouldReceive = targeted && fields[1] != "before";
+        bool countOk = shouldReceive ? _comboPingSenders.Count == 1 && _comboPingSenders[0] == sender
+            : _comboPingSenders.Count == 0;
+        var toast = NRun.Instance?.GlobalUi is { } ui ? FindNodeByName(ui, "CardReminderComboPingToast") as Control : null;
+        bool visible = toast?.IsVisibleInTree() == true;
+        bool content = !shouldShow;
+        if (shouldShow && toast is { MouseFilter: Control.MouseFilterEnum.Ignore } && visible)
+        {
+            var first = PingHandCard(follow ? sender : localId, "ONE_FOR_ALL");
+            var second = PingHandCard(follow ? localId : sender, fields[1] == "relay" ? "NEUTRALIZE" : "ANGER");
+            string text = string.Join(" ", FindAllNodesOfType<Label>(toast).Where(l => l.IsVisibleInTree()).Select(l => l.Text));
+            content = first != null && second != null
+                && text.Contains(ShowMoreText.Get(follow ? "combo_ping_follow" : "combo_ping_lead"), StringComparison.Ordinal)
+                && FindAllNodesOfType<Control>(toast).All(c => c.MouseFilter == Control.MouseFilterEnum.Ignore)
+                && text.Contains(first.Title, StringComparison.Ordinal)
+                && text.IndexOf(first.Title, StringComparison.Ordinal) < text.IndexOf(second.Title, StringComparison.Ordinal);
+            TaskHelper.RunSafely(CaptureScreenshotAsync(fields[1] switch
+            {
+                "relay" => "33_combo_ping_relay.png",
+                "direct" => "34_combo_ping_host.png",
+                _ => "32_combo_ping_receiver.png"
+            }));
+        }
+        return countOk && visible == shouldShow && content ? "OK"
+            : $"client={localId} count={_comboPingSenders.Count} visible={visible} content={content}";
+    }
+
+    private const string PreviewStyleCase = "配合预览图标、说明与仅描边";
+    private const string CharacterIconCase = "配合建议中队友头像与先后手对应";
+    private bool _tc55TeammateSecond;
+    private const string BenefitCase = "配合收益值与实际目标伤害增量一致";
+    private int _tc56Icons, _tc56Details;
+
+    // Use the two known single-hit fixtures, not the mod's benefit calculator.
+    // Account for the selected enemy's powers, damage cap, HP and remaining block.
+    private static int CheckTc56Damage(HandCombo? combo, int baseDamage, int addedDamage)
+    {
+        if (combo is not { Benefit: { Kind: ComboBenefitKind.Damage } benefit }
+            || combo.Targets.FirstOrDefault() is not { } target
+            || NRun.Instance?.GlobalUi is not { } ui || FindNodeOfType<HandComboPreview>(ui) is not { } panel)
+            return 0;
+        var card = combo.Second;
+        var vars = card.DynamicVars.Values;
+        var props = vars.OfType<DamageVar>().FirstOrDefault()?.Props
+            ?? vars.OfType<CalculatedDamageVar>().FirstOrDefault()?.Props;
+        if (props is not { } damageProps) return 0;
+        int Damage(int raw)
+        {
+            var owner = card.Owner;
+            decimal amount = Hook.ModifyDamage(owner.RunState, card.CombatState, target, owner.Creature, raw,
+                damageProps, card, null, ModifyDamageHookType.All, CardPreviewMode.Normal, out _);
+            var result = CreatureCmd.GetDamageResultsPreview(owner.RunState, card.CombatState, target, amount,
+                damageProps, owner.Creature, card, DamagePreviewTiming.Immediate).FirstOrDefault(r => r.Receiver == target);
+            return Math.Min(result?.TotalDamage ?? 0, target.CurrentHp + target.Block);
+        }
+        int expected = Damage(baseDamage + addedDamage) - Damage(baseDamage);
+        string text = string.Format(ShowMoreText.Get("combo_gain_damage"), expected);
+        var labels = FindAllNodesOfType<Label>(panel).Where(l => l.Name == "ComboBenefit" && l.IsVisibleInTree()).ToArray();
+        Entry.Logger.Info($"[TestHarness] TC-56 {combo.Reason}: target={target.CombatId}, expected={expected}, "
+            + $"model={benefit.Amount}, labels=[{string.Join(",", labels.Select(l => l.Text))}]");
+        return expected > 0 && benefit.Amount == expected && labels.Any(l => l.Text == text && l.Size.X > 0
+            && l.Size.Y > 0 && l.MouseFilter == Control.MouseFilterEnum.Ignore) ? expected : 0;
+    }
+
+    private static bool CheckTc55Icons(IReadOnlyList<HandCombo> suggestions, bool teammateFirst)
+    {
+        if (suggestions.Count == 0 || NRun.Instance?.GlobalUi is not { } ui
+            || FindNodeOfType<HandComboPreview>(ui) is not { } panel || !panel.IsVisibleInTree()) return false;
+
+        var textures = FindAllNodesOfType<TextureRect>(panel).Where(t => t.IsVisibleInTree()).ToArray();
+        var effects = textures.Where(t => t.Name == "ComboEffectIcon").ToArray();
+        if (effects.Length != suggestions.Count
+            || textures.Count(t => t.Name == "ComboCharacterIcon") != suggestions.Count) return false;
+
+        for (int i = 0; i < effects.Length; i++)
+        {
+            var combo = suggestions[i];
+            var effect = effects[i];
+            if (effect.Texture == null || !ReferenceEquals(effect.Texture, DebuffVisualCatalog.ResolveComboIcon(combo))
+                || effect.GetParent() is not HBoxContainer row
+                || (combo.First.Owner == combo.Teammate) != teammateFirst) return false;
+
+            var steps = row.GetChildren().OfType<HBoxContainer>().ToArray();
+            if (steps.Length != 2 || steps[teammateFirst ? 0 : 1].GetChildren().ToArray() is not [TextureRect icon, Label id]
+                || steps[teammateFirst ? 1 : 0].GetChildren().ToArray() is not [Label local]) return false;
+            var teammate = combo.Teammate;
+            string name = MultiplayerPlayerInfo.GetPlayerDisplayName(teammate);
+            string format = ShowMoreText.Get("combo_step");
+            float gap = id.GetGlobalRect().Position.X - icon.GetGlobalRect().End.X;
+            if (icon.Name != "ComboCharacterIcon" || icon.Texture == null || !icon.IsVisibleInTree()
+                || !ReferenceEquals(icon.Texture, teammate.Character.IconTexture)
+                || icon.MouseFilter != Control.MouseFilterEnum.Ignore || icon.Size.X <= 0 || icon.Size.Y <= 0
+                || gap is < -0.5f or > 10f || !id.IsVisibleInTree() || !local.IsVisibleInTree()
+                || id.Text != string.Format(format, name, (teammateFirst ? combo.First : combo.Second).Title)
+                || local.Text != string.Format(format, ShowMoreText.Get("combo_you"), (teammateFirst ? combo.Second : combo.First).Title))
+                return false;
+        }
+        return true;
+    }
+
+    private async Task RunTc36PreviewStyleAsync(NHandCardHolder holder, TeammateCardSlot slot, Func<bool> hasDetails)
+    {
+        if (NRun.Instance?.GlobalUi is not { } ui || FindNodeOfType<HandComboPreview>(ui) is not { } panel
+            || holder.CardModel is not { } anger || slot.CardModel is not { } oneForAll)
+        {
+            RecordResult("TC-36", PreviewStyleCase, false, "Missing combo preview, ANGER or ONE_FOR_ALL.");
+            RecordResult("TC-55", CharacterIconCase, false, "Missing combo preview, ANGER or ONE_FOR_ALL.");
+            return;
+        }
+
+        var style = GetChoiceBinding("combo_preview_style");
+        var enabled = GetToggleBinding("show_combo_preview");
+        string original = style.Read();
+        bool wasEnabled = enabled.Read();
+        string path = GetGlobalSettingsFilePath();
+        byte[] previousFile = File.ReadAllBytes(path);
+        var expected = CardDebuffInspector.AnalyzeCard(oneForAll).Debuffs
+            .FirstOrDefault(d => d.PowerId == SynergyCatalog.OneForAllPowerId)?.Icon;
+        bool HasIcons(bool local)
+        {
+            var icons = FindAllNodesOfType<TextureRect>(panel)
+                .Where(i => i.Name == "ComboEffectIcon" && i.IsVisibleInTree()).ToList();
+            string[] labels = FindAllNodesOfType<Label>(panel).Where(l => l.IsVisibleInTree()).Select(l => l.Text).ToArray();
+            return panel.IsVisibleInTree() && expected != null && icons.Any(i => ReferenceEquals(i.Texture, expected))
+                && (local ? icons.Count == 3 : icons.Count > 0)
+                && icons.All(i => i.Texture != null && !ReferenceEquals(i.Texture, DebuffVisualCatalog.ResolveMissingDebuffIcon())
+                    && i.Size.X > 0 && i.Size.Y > 0 && i.MouseFilter == Control.MouseFilterEnum.Ignore)
+                && labels.Any(l => l.Contains(anger.Title, StringComparison.Ordinal))
+                && labels.Any(l => l.Contains(oneForAll.Title, StringComparison.Ordinal))
+                && labels.Contains(ShowMoreText.Get("combo_arrow"))
+                && CheckLinkedPair(holder, slot, ComboRole.Second);
+        }
+
+        CardReminderSettings.SettingsArea notified = CardReminderSettings.SettingsArea.None;
+        void TrackStyle(CardReminderSettings.SettingsArea area) => notified |= area;
+        try
+        {
+            SetComboHover(holder, slot, local: true, enter: true);
+            await DelaySeconds(0.8);
+            bool localIcons = original == "icons" && HasIcons(local: true) && !hasDetails();
+            var ordered = ReminderRuleEngine.Default.CollectHandCombos(anger);
+            bool ownHover = localIcons && CheckTc55Icons(ordered, teammateFirst: true);
+            bool ranked = ordered.Count == 3 && ordered[0].First.Id.Entry == "ENRAPTURE"
+                && ordered[0].Benefit is { Kind: ComboBenefitKind.Damage, Amount: >= 6 }
+                && ordered[0].Rank.CompareTo(ordered[1].Rank) >= 0 && ordered[1].Rank.CompareTo(ordered[2].Rank) >= 0;
+            int distinctPlayers = ordered.DistinctBy(c => c.Teammate.NetId).Count();
+            RecordResult("TC-60", "按战斗收益排序并分散相近的配合", ownHover && ranked
+                && (_expectedPlayers == 2 || distinctPlayers >= 2),
+                $"ranked={ranked}, peers={distinctPlayers}, rows={string.Join(", ", ordered.Select(c => $"{c.Teammate.NetId}/{c.Reason}/{c.Benefit?.Amount}"))}");
+            await CaptureScreenshotAsync("26_combo_icons_local.png");
+            SetComboHover(holder, slot, local: true, enter: false);
+            await WaitUntilAsync(HighlightsCleared, timeoutSec: 1);
+
+            slot.EmitSignal(Control.SignalName.MouseEntered);
+            await DelaySeconds(0.8);
+            bool icons = HasIcons(local: false) && !hasDetails();
+            var teammateRows = ReminderRuleEngine.Default.CollectHandCombos(oneForAll);
+            bool peerHover = icons && CheckTc55Icons(teammateRows, teammateFirst: true);
+            var zeroCost = teammateRows.FirstOrDefault(c => c.First == oneForAll && c.Second == anger
+                && c.Reason == "combo_zero_cost");
+            _tc56Icons = CheckTc56Damage(zeroCost, baseDamage: 6, addedDamage: 3);
+            await CaptureScreenshotAsync("27_combo_icons_teammate.png");
+            CardReminderSettings.SettingsAreaChanged += TrackStyle;
+            style.Write("details");
+            await DelaySeconds(0.15);
+            bool details = HasIcons(local: false) && hasDetails();
+            bool detailed = details && CheckTc55Icons(teammateRows, teammateFirst: true);
+            _tc56Details = CheckTc56Damage(zeroCost, baseDamage: 6, addedDamage: 3);
+            RecordResult("TC-55", CharacterIconCase, _tc55TeammateSecond && ownHover && peerHover && detailed,
+                $"teammateSecond={_tc55TeammateSecond}, ownHover={ownHover}, peerHover={peerHover}, details={detailed}");
+            await CaptureScreenshotAsync("28_combo_details.png");
+            style.Write("outline");
+            style.Save();
+            await DelaySeconds(0.15);
+            bool persisted = JsonSerializer.Deserialize<CardReminderConfig>(File.ReadAllBytes(path),
+                new JsonSerializerOptions { PropertyNameCaseInsensitive = true })?.ComboPreviewStyle == "outline";
+            bool outline = !panel.IsVisibleInTree() && slot.HoverTipReserveWidth == 0f
+                && CheckLinkedPair(holder, slot, ComboRole.Second) && VisibleHoverTips() != null;
+            await CaptureScreenshotAsync("29_combo_outline.png");
+            style.Write(((IDefaultModSettingsValueBinding<string>)style).CreateDefaultValue());
+            await DelaySeconds(0.15);
+            bool restored = CardReminderSettings.ComboPreviewStyle == "icons" && HasIcons(local: false)
+                && !hasDetails() && slot.HoverTipReserveWidth == HandComboPreview.ReservedWidth;
+            style.Write("outline");
+            await DelaySeconds(0.15);
+            CardReminderSettings.SettingsAreaChanged -= TrackStyle;
+            enabled.Write(false);
+            await DelaySeconds(0.15);
+            bool off = HighlightsCleared() && !panel.IsVisibleInTree() && slot.HoverTipReserveWidth == 0f;
+            RecordResult("TC-36", PreviewStyleCase, localIcons && icons && details && persisted && outline
+                && restored && off && notified == CardReminderSettings.SettingsArea.Hover,
+                $"local={localIcons}, icons={icons}, details={details}, persisted={persisted}, outline={outline}, reset={restored}, off={off}, area={notified}");
+        }
+        finally
+        {
+            CardReminderSettings.SettingsAreaChanged -= TrackStyle;
+            slot.ForceClearHover();
+            style.Write(original);
+            enabled.Write(wasEnabled);
+            File.WriteAllBytes(path, previousFile);
+        }
     }
 
     private NHoverTipSet? VisibleHoverTips() => FindAllNodesOfType<NHoverTipSet>(GetTree().Root)
@@ -2331,6 +3061,8 @@ public sealed partial class CardReminderTestHarness : Node
             && intercepts.All(slot => !CardDebuffInspector.ReadComboInputs(slot.CardModel!).GrantsAllyBlock);
         bool linked;
         bool explained;
+        var style = GetChoiceBinding("combo_preview_style");
+        string originalStyle = style.Read();
         try
         {
             holder.Call(NHandCardHolder.MethodName.OnFocus);
@@ -2338,18 +3070,87 @@ public sealed partial class CardReminderTestHarness : Node
             linked = HasHighlight(holder, ComboRole.Second)
                 && lifts.All(slot => HasHighlight(slot, ComboRole.First))
                 && intercepts.All(slot => FindNodeOfType<ComboCardHighlight>(slot)?.IsVisibleInTree() != true);
+            await CaptureScreenshotAsync("19_combo_ally_block.png");
+            style.Write("details");
+            await DelaySeconds(0.15);
             explained = FindNodeByName(ui, "CardReminderComboPreview") is Control preview
                 && FindAllNodesOfType<Label>(preview).Any(label => label.IsVisibleInTree()
                     && label.Text == ShowMoreText.Get("combo_block_damage"));
-            await CaptureScreenshotAsync("19_combo_ally_block.png");
+        }
+        finally
+        {
+            holder.Call(NHandCardHolder.MethodName.OnUnfocus);
+            style.Write(originalStyle);
+        }
+        bool cleared = await WaitUntilAsync(HighlightsCleared, timeoutSec: 1);
+        RecordResult("TC-25", caseName, inputs && linked && explained && cleared,
+            $"inputs={inputs}, linked={linked}, explained={explained}, cleared={cleared}, peers={lifts.Length}");
+    }
+
+    private async Task RunTc52BodySlamDamageAsync()
+    {
+        const string caseName = "全身撞击按实时格挡筛选易伤";
+        // Add a guaranteed Vulnerable source on each peer even if nobody drew Bash.
+        // A potion changes actual block without consuming the Energy needed for TC-27.
+        await SendClientCommandAsync("CMD:remove_card DISMANTLE");
+        await SendClientCommandAsync("CMD:card BASH");
+        ExecuteLocalConsole("potion BLOCK_POTION");
+        var me = LocalContext.GetMe(RunManager.Instance.DebugOnlyGetState());
+        int peers = _expectedPlayers - 1;
+        if (me?.Creature.CombatState is not { } combat || LocalHandCard("BODY_SLAM") is not { } slam
+            || HandHolder(slam) is not { } holder || combat.HittableEnemies.FirstOrDefault(enemy =>
+                enemy.IsAlive && !enemy.HasPower<ArtifactPower>() && !enemy.HasPower<VulnerablePower>()) is not { } target
+            || !await WaitUntilAsync(() => me.Potions.Any(p => p.Id.Entry == "BLOCK_POTION")
+                && VisibleRemoteSlots("BASH").Select(s => s.CardModel!.Owner.NetId).Distinct().Count() == peers
+                && VisibleRemoteSlots("LIFT").Length == peers && !RunManager.Instance.ActionExecutor.IsRunning, timeoutSec: 4))
+        {
+            RecordResult("TC-52", caseName, false, "Missing BODY_SLAM, BASH, LIFT, potion or susceptible enemy.");
+            RecordResult("TC-56", BenefitCase, false, "Missing the LIFT and BODY_SLAM fixture.");
+            return;
+        }
+
+        var potion = me.Potions.First(p => p.Id.Entry == "BLOCK_POTION");
+        var bashes = VisibleRemoteSlots("BASH");
+        var lifts = VisibleRemoteSlots("LIFT");
+        var engine = ReminderRuleEngine.Default;
+        int VulnerableReminders() => engine.CollectTeammateDebuffs(combat, me, target, onlyPlayable: true, playedCard: slam)
+            .Count(row => row.Debuffs.Any(effect => effect.PowerId == SynergyCatalog.VulnerablePowerId));
+        try
+        {
+            holder.Call(NHandCardHolder.MethodName.OnFocus);
+            await DelaySeconds(0.8);
+            var before = me.Creature.Block;
+            bool allyBlock = HasHighlight(holder, ComboRole.Second) && lifts.All(s => HasHighlight(s, ComboRole.First))
+                && engine.CollectHandCombos(slam).Any(c => c.First.Id.Entry == "LIFT" && c.Reason == "combo_block_damage");
+            var lift = engine.CollectHandCombos(slam).FirstOrDefault(c => c.First.Id.Entry == "LIFT"
+                && c.Second == slam && c.Reason == "combo_block_damage");
+            int gain = CheckTc56Damage(lift, baseDamage: 0, addedDamage: 11);
+            RecordResult("TC-56", BenefitCase, before == 0 && gain > 0 && _tc56Icons > 0 && _tc56Icons == _tc56Details,
+                $"oneForAll={_tc56Icons}, details={_tc56Details}, lift={gain}, startingBlock={before}");
+            bool excluded = bashes.All(s => FindNodeOfType<ComboCardHighlight>(s)?.IsVisibleInTree() != true
+                && engine.FindHandCombo(s.CardModel!, slam) == null);
+            int remindersBefore = VulnerableReminders();
+            await CaptureScreenshotAsync("72_body_slam_no_block.png");
+
+            if (me.CanUseOrRemovePotions && potion.IsValidTarget(me.Creature))
+                potion.EnqueueManualUse(me.Creature);
+            bool applied = await WaitUntilAsync(() => !me.Potions.Contains(potion) && me.Creature.Block > before
+                && !RunManager.Instance.ActionExecutor.IsRunning, timeoutSec: 4);
+            bool refreshed = await WaitUntilAsync(() => HasHighlight(holder, ComboRole.Second)
+                && lifts.All(s => HasHighlight(s, ComboRole.First))
+                && bashes.All(s => HasHighlight(s, ComboRole.First)), timeoutSec: 2);
+            bool matched = bashes.All(s => engine.FindHandCombo(s.CardModel!, slam) is { Reason: "combo_vulnerable" });
+            int remindersAfter = VulnerableReminders();
+            await CaptureScreenshotAsync("73_body_slam_with_block.png");
+            RecordResult("TC-52", caseName, before == 0 && allyBlock && excluded && remindersBefore == 0
+                && applied && refreshed && matched && remindersAfter == peers,
+                $"block={before}->{me.Creature.Block}, lift={allyBlock}, bashExcluded={excluded}, potion={applied}, "
+                + $"refreshed={refreshed}, bashMatched={matched}, reminders={remindersBefore}->{remindersAfter}/{peers}");
         }
         finally
         {
             holder.Call(NHandCardHolder.MethodName.OnUnfocus);
         }
-        bool cleared = await WaitUntilAsync(HighlightsCleared, timeoutSec: 1);
-        RecordResult("TC-25", caseName, inputs && linked && explained && cleared,
-            $"inputs={inputs}, linked={linked}, explained={explained}, cleared={cleared}, peers={lifts.Length}");
     }
 
     private async Task RunTc26DirectPowerSourcesAsync()
@@ -2414,7 +3215,7 @@ public sealed partial class CardReminderTestHarness : Node
         {
             holder.Call(NHandCardHolder.MethodName.OnFocus);
             await DelaySeconds(0.8);
-            linked = HasHighlight(holder, ComboRole.Second)
+            linked = HasHighlight(holder, ComboRole.Second) && HasEnergyIcon("-1")
                 && VisibleRemoteSlots("SHOCKWAVE").All(slot => HasHighlight(slot, ComboRole.First));
             await CaptureScreenshotAsync("20_combo_exhaust.png");
         }
@@ -2427,6 +3228,883 @@ public sealed partial class CardReminderTestHarness : Node
             && midnight.CanPlay() && VisibleRemoteSlots("SHOCKWAVE").Length == 0, timeoutSec: 6);
         RecordResult("TC-27", caseName, shortOne && matched && linked && playable,
             $"energy={energy}, price={price}->{midnight.EnergyCost.GetAmountToSpend()}, shortOne={shortOne}, matched={matched}, linked={linked}, playable={playable}");
+    }
+
+    // Send input to the same game viewport as real mouse events. Never invoke the overlay's
+    // select, submit or advance methods. IPC reads the remote state and drives actual plays.
+    private static ManualMarkOverlay? MarkOverlay => NRun.Instance?.GlobalUi is { } ui
+        ? FindNodeOfType<ManualMarkOverlay>(ui) : null;
+
+    private static string MarkKey(AbstractModel? item) => item switch
+    {
+        CardModel card => $"{card.Owner.NetId}/{card.Id.Entry}",
+        PotionModel potion => $"{potion.Owner.NetId}/{potion.Id.Entry}",
+        _ => "-"
+    };
+
+    private static bool MarkMatches(ManualMarkOverlay overlay, ulong sender, string first, string second, int step,
+        uint? targetId = null)
+    {
+        if (!overlay.IsShowing || overlay.IsSelecting || overlay.SenderId != sender || overlay.CompletedSteps != step
+            || MarkKey(overlay.First) != first || MarkKey(overlay.Second) != second
+            || FindNodeOfType<ManualMarkBanner>(overlay) is not { } banner || !banner.IsVisibleInTree()) return false;
+        string[] labels = FindAllNodesOfType<Label>(banner).Where(label => label.IsVisibleInTree()).Select(l => l.Text).ToArray();
+        if (overlay.MouseFilter != Control.MouseFilterEnum.Ignore
+            || FindAllNodesOfType<Control>(banner).Any(c => c.MouseFilter != Control.MouseFilterEnum.Ignore)
+            || labels.Count(l => l == ShowMoreText.Get("mark_done")) != step) return false;
+        int art = FindAllNodesOfType<TextureRect>(banner).Count(t => t.IsVisibleInTree() && t.Texture != null);
+        if (targetId is { } id)
+        {
+            // In the fixed two-enemy encounter, derive the expected ordinal from this
+            // viewport's hitboxes independently of the banner and the combat ID order.
+            if (overlay.Second != null || overlay.Target is not { } enemy || enemy.CombatId != id
+                || enemy.CombatState?.HittableEnemies.FirstOrDefault(e => e.Name == enemy.Name
+                    && !ReferenceEquals(e, enemy)) is not { } other
+                || !VanillaMarkAdapter.TryGetEnemyBounds(enemy, out var targetBox)
+                || !VanillaMarkAdapter.TryGetEnemyBounds(other, out var otherBox)) return false;
+            int rank = targetBox.GetCenter().X < otherBox.GetCenter().X ? 1 : 2;
+            bool area = overlay.First is CardModel { TargetType: TargetType.AllEnemies };
+            return art == 1 && labels.Contains(ShowMoreText.Get("combo_arrow"))
+                && labels.Contains(ShowMoreText.Get(area ? "mark_enemy_area" : "mark_enemy"))
+                && FindNodeByName(banner, "MarkedEnemyName") is Label label && label.IsVisibleInTree()
+                && label.Text == string.Format(ShowMoreText.Get("mark_enemy_rank"), enemy.Name, rank);
+        }
+        int expected = second == "-" ? 1 : 2;
+        return overlay.Target == null && art == expected
+            && labels.Contains(ShowMoreText.Get("combo_arrow")) == (expected == 2);
+    }
+
+    private string? InspectManualMark(string instruction, ulong localId)
+    {
+        // A bystander can still have their own previous plan on screen. Count only new deliveries.
+        string[] fields = instruction.Split(':');
+        ulong sender = ulong.Parse(fields[1]);
+        bool targeted = fields[2].Split(',').Contains(localId.ToString());
+        int step = int.Parse(fields[5]);
+        bool expected = targeted && step == 0;
+        bool countOk = expected ? _markSenders.Count == 1 && _markSenders[0] == sender : _markSenders.Count == 0;
+        int count = _markSenders.Count;
+        var overlay = MarkOverlay;
+        uint? enemy = fields.Length > 7 ? uint.Parse(fields[7]) : null;
+        bool stateOk = !targeted || (overlay != null && (step < 0
+            ? !overlay.IsShowing && !overlay.IsSelecting
+            : MarkMatches(overlay, sender, fields[3], fields[4], step, enemy)));
+        // The file-system probe can arrive before this peer finishes the actual action.
+        // Wait for its own view to reach the requested step without repeating any input.
+        if (!stateOk && Time.GetTicksMsec() < _markReadDeadline) return null;
+        // TC-44/51: only the host owns step two. Remember even a short cue between IPC checks.
+        if (targeted && fields[4] != "-")
+        {
+            if (step == 0)
+            {
+                _handoffWatch = overlay;
+                _unexpectedHandoff = false;
+            }
+            else if (step == 1)
+            {
+                _handoffWatch = null;
+                if (_unexpectedHandoff || overlay?.HandoffActive == true)
+                    return $"Unexpected handoff on first player {localId}.";
+            }
+        }
+        _markSenders.Clear();
+        if (targeted && enemy.HasValue && fields.Length > 8 && fields[8] == "wrong")
+        {
+            if (step == 0)
+            {
+                _wrongEnemyCompleted = false;
+                _wrongEnemyWatch = overlay;
+            }
+            else
+            {
+                stateOk &= !_wrongEnemyCompleted && _wrongEnemyWatch != null;
+                _wrongEnemyWatch = null;
+            }
+        }
+        if (targeted && localId.ToString() == fields[2].Split(',')[0] && int.TryParse(fields[6], out int shot) && shot > 0)
+        {
+            TaskHelper.RunSafely(CaptureScreenshotAsync($"{shot}_manual_receiver.png"));
+        }
+        return countOk && stateOk ? "OK"
+            : $"peer={localId}, count={count}, targeted={targeted}, visible={overlay?.IsShowing}, step={overlay?.CompletedSteps}, items={MarkKey(overlay?.First)}->{MarkKey(overlay?.Second)}, target={overlay?.Target?.CombatId}";
+    }
+
+    private static string UseMarkedItem(string instruction, ulong localId)
+    {
+        string[] fields = instruction.Split(':');
+        if (localId != ulong.Parse(fields[1])) return "OK";
+        var run = RunManager.Instance.DebugOnlyGetState();
+        var me = LocalContext.GetMe(run);
+        if (fields[3] == "FIRE_POTION")
+        {
+            if (me is not { CanUseOrRemovePotions: true } || !IsPlayPhase()
+                || me.Potions.FirstOrDefault(p => p.Id.Entry == fields[3]) is not { } fire
+                || me.Creature.CombatState?.HittableEnemies.FirstOrDefault(c => c.CombatId == uint.Parse(fields[2])) is not { } enemy
+                || !fire.IsValidTarget(enemy)) return "No usable fire potion or enemy";
+            fire.EnqueueManualUse(enemy);
+            return "OK";
+        }
+        if (fields[3] == "BASH")
+        {
+            var enemy = me?.Creature.CombatState?.GetCreature(uint.Parse(fields[2]));
+            return enemy is { IsEnemy: true } && LocalHandCard("BASH") is { } bash
+                && bash.CanPlayTargeting(enemy) && bash.TryManualPlay(enemy) ? "OK" : "Cannot play Bash";
+        }
+        var recipient = run?.Players.FirstOrDefault(p => p.NetId == ulong.Parse(fields[2]));
+        if (me == null || recipient == null || !IsPlayPhase()) return "Not in play phase";
+        if (fields[3] == "BLOCK_POTION" && me.Potions.FirstOrDefault(p => p.Id.Entry == fields[3]) is { } potion
+            && me.CanUseOrRemovePotions && potion.IsValidTarget(recipient.Creature))
+        {
+            potion.EnqueueManualUse(recipient.Creature);
+            return "OK";
+        }
+        if (fields[3] == "LIFT")
+            return LocalHandCard("LIFT") is { } lift && lift.CanPlayTargeting(recipient.Creature)
+                && lift.TryManualPlay(recipient.Creature) ? "OK" : "Cannot play Lift";
+        return fields[3] == "DEFLECT" && LocalHandCard("DEFLECT") is { } card && card.CanPlay()
+            && card.TryManualPlay(null) ? "OK" : $"Cannot play {fields[3]}";
+    }
+
+    private sealed class MarkInput(ManualMarkOverlay overlay)
+    {
+        private readonly Viewport _viewport = overlay.GetViewport();
+        public void KeyEvent(Key key, bool down) => _viewport.PushInput(new InputEventKey
+        {
+            Keycode = key, PhysicalKeycode = key, Pressed = down, AltPressed = key != Key.Alt || down
+        }, true);
+
+        public void Move(Vector2 point, bool alt) => _viewport.PushInput(new InputEventMouseMotion
+        {
+            Position = point, GlobalPosition = point, AltPressed = alt
+        }, true);
+
+        public bool Click(AbstractModel? item, bool alt = true)
+        {
+            if (item == null)
+                return ClickAt(_viewport.GetVisibleRect().Size * new Vector2(0.05f, 0.63f), alt);
+            if (ManualMarkOverlay.TryGetBounds(item, out var bounds)) return ClickBounds(bounds, alt);
+            Entry.Logger.Warn($"[TestHarness] Missing bounds for {MarkKey(item)}");
+            return false;
+        }
+
+        public bool ClickEnemy(Creature enemy)
+            => VanillaMarkAdapter.TryGetEnemyBounds(enemy, out var bounds) && ClickBounds(bounds, true);
+
+        public bool Hover(AbstractModel item)
+        {
+            if (!ManualMarkOverlay.TryGetBounds(item, out var bounds)) return false;
+            var rect = (overlay.GetCanvasTransform() * bounds).Intersection(_viewport.GetVisibleRect());
+            if (!rect.HasArea()) return false;
+            Move(rect.GetCenter(), false);
+            return true;
+        }
+
+        private bool ClickBounds(Rect2 bounds, bool alt)
+        {
+            var rect = (overlay.GetCanvasTransform() * bounds).Intersection(_viewport.GetVisibleRect());
+            return rect.HasArea() && ClickAt(rect.GetCenter(), alt);
+        }
+
+        private bool ClickAt(Vector2 point, bool alt)
+        {
+            Move(point, alt);
+            foreach (bool down in new[] { true, false })
+            {
+                _viewport.PushInput(new InputEventMouseButton
+                {
+                    ButtonIndex = MouseButton.Right, Pressed = down, AltPressed = alt,
+                    Position = point, GlobalPosition = point
+                }, true);
+            }
+            return true;
+        }
+    }
+
+    private const string GuideCase = "首次标记按键引导与持久化";
+    private const string HandoffCase = "第一步完成后仅本机接力动效";
+
+    private async Task RunTc49GuideAsync(ManualMarkOverlay overlay, MarkInput input, AbstractModel item)
+    {
+        var config = ModDataStore.For(Entry.ModId).Get<CardReminderConfig>("settings");
+        bool previous = config.ManualMarkGuideSeen;
+        string path = GetGlobalSettingsFilePath();
+        byte[] originalFile = File.ReadAllBytes(path);
+        bool? SavedFlag() => JsonSerializer.Deserialize<CardReminderConfig>(File.ReadAllBytes(path),
+            new JsonSerializerOptions { PropertyNameCaseInsensitive = true })?.ManualMarkGuideSeen;
+        bool Showing(string key) => overlay.GuideVisible && FindNodeByName(overlay, "GuideAction") is Label label
+            && label.IsVisibleInTree() && label.Text == ShowMoreText.Get(key);
+        try
+        {
+            // Start with an unseen guide even on a previously used account. Save the entire shared
+            // settings object through RitsuLib so an old true value cannot satisfy the persistence check.
+            config.ManualMarkGuideSeen = false;
+            GetToggleBinding("hover_zoom").Save();
+            overlay.ReloadGuideStateForTest();
+            bool fresh = SavedFlag() == false && !CardReminderSettings.ManualMarkGuideSeen;
+            bool entered = input.Hover(item);
+            await DelaySeconds(0.12);
+            input.Move(Vector2.One, false);
+            await DelaySeconds(0.65);
+            bool cancelled = !overlay.GuideVisible && !CardReminderSettings.ManualMarkGuideSeen;
+            bool hold = input.Hover(item) && await WaitUntilAsync(() => Showing("mark_guide_hold"), 1.8);
+            bool passive = ManualMarkOverlay.BannerActive && !overlay.IsSelecting && !overlay.IsShowing
+                && FindNodeOfType<ManualMarkGuide>(overlay) is { } guide
+                && FindAllNodesOfType<Control>(guide).All(n => n.MouseFilter == Control.MouseFilterEnum.Ignore);
+            await DelaySeconds(0.28);
+            await CaptureScreenshotAsync("65_mark_guide_hold.png");
+            bool click = await WaitUntilAsync(() => Showing("mark_guide_click"), 1.6);
+            await DelaySeconds(0.49);
+            await CaptureScreenshotAsync("66_mark_guide_click.png");
+            bool release = await WaitUntilAsync(() => Showing("mark_guide_release"), 1.6);
+            await DelaySeconds(0.74);
+            await CaptureScreenshotAsync("67_mark_guide_release.png");
+            bool closed = await WaitUntilAsync(() => !overlay.GuideVisible && !ManualMarkOverlay.BannerActive, 1.8);
+            bool saved = CardReminderSettings.ManualMarkGuideSeen && SavedFlag() == true;
+            input.Move(Vector2.One, false);
+            overlay.ReloadGuideStateForTest();
+            bool again = input.Hover(item);
+            await DelaySeconds(0.85);
+            bool once = again && !overlay.GuideVisible && !overlay.IsSelecting && !overlay.IsShowing;
+            RecordResult("TC-49", GuideCase, fresh && entered && cancelled && hold && click && release
+                && passive && closed && saved && once,
+                $"fresh={fresh}, entered={entered}, cancelled={cancelled}, hold={hold}, click={click}, release={release}, passive={passive}, closed={closed}, saved={saved}, once={once}");
+        }
+        finally
+        {
+            input.Move(Vector2.One, false);
+            overlay.ReloadGuideStateForTest(seen: true);
+            config.ManualMarkGuideSeen = previous;
+            File.WriteAllBytes(path, originalFile);
+        }
+    }
+
+    private async Task RunManualMarksAsync()
+    {
+        string[] names = ["手动标记取消与普通右键", "单卡与单药水标记", "双卡与双药水连线", "用药与出牌推进配合进度"];
+        var run = RunManager.Instance.DebugOnlyGetState();
+        var me = LocalContext.GetMe(run);
+        var teammate = run?.Players.FirstOrDefault(p => p != me && RunEventHub.CanPing(p.NetId));
+        var overlay = MarkOverlay;
+        if (me == null || teammate == null || overlay == null || !IsPlayPhase())
+        {
+            Missing("Missing mark overlay, compatible teammate or combat.");
+            return;
+        }
+        void Missing(string reason)
+        {
+            for (int i = 0; i < names.Length; i++) RecordResult($"TC-{41 + i}", names[i], false, reason);
+            RecordResult("TC-49", GuideCase, false, reason);
+            RecordResult("TC-51", HandoffCase, false, reason);
+            RecordResult("TC-63", AudienceCase, false, reason);
+        }
+
+        // TC-27 has already resolved. Reuse its vacated client slot and the potion from TC-02.
+        ExecuteLocalConsole("remove_card MIDNIGHT");
+        ExecuteLocalConsole("card ENTRENCH");
+        ExecuteLocalConsole("potion BLOCK_POTION");
+        await SendClientCommandAsync("CMD:card DEFLECT");
+        await DelaySeconds(1.3);
+        if (LocalHandCard("ENTRENCH") is not { } mine || PingHandCard(teammate.NetId, "DEFLECT") is not { } theirs
+            || me.Potions.FirstOrDefault(p => p.Id.Entry == "BLOCK_POTION") is not { } myPotion
+            || teammate.Potions.FirstOrDefault(p => p.Id.Entry == "BLOCK_POTION") is not { } theirPotion)
+        {
+            Missing("Missing ENTRENCH, DEFLECT or BLOCK_POTION.");
+            return;
+        }
+
+        ulong host = me.NetId;
+        ulong other = teammate.NetId;
+        ulong[] peers = run!.Players.Select(p => p.NetId).Where(id => id != host).ToArray();
+        string compatible = string.Join(",", peers.Where(RunEventHub.CanPing));
+        var input = new MarkInput(overlay);
+        async Task<bool> Check(AbstractModel? first, AbstractModel? second, int step, int shot = 0)
+        {
+            string audience = (first == myPotion && second == null) ? compatible : other.ToString();
+            bool local = step < 0 ? !overlay.IsShowing && !overlay.IsSelecting
+                : MarkMatches(overlay, host, MarkKey(first), MarkKey(second), step)
+                  && ReferenceEquals(overlay.First, first) && ReferenceEquals(overlay.Second, second);
+            bool remote = await CheckPingClientsAsync(peers,
+                $"MARK_CHECK:{host}:{audience}:{MarkKey(first)}:{MarkKey(second)}:{step}:{shot}");
+            return local && remote && _markSenders.Count == 0;
+        }
+
+        ulong nextSend = 0;
+        async Task<bool> Send(AbstractModel first, AbstractModel? second, int shot, int receiverShot = 0)
+        {
+            ulong now = Time.GetTicksMsec();
+            if (now < nextSend) await DelaySeconds((nextSend - now) / 1000.0);
+            input.KeyEvent(Key.Alt, true);
+            bool picked = input.Click(first) && overlay.IsSelecting && ReferenceEquals(overlay.First, first);
+            if (second != null)
+            {
+                if (first == theirPotion && second == mine)
+                {
+                    input.Move(overlay.GetViewport().GetVisibleRect().Size * new Vector2(0.53f, 0.53f), true);
+                    await CaptureScreenshotAsync("40_manual_pointer.png");
+                }
+                picked &= input.Click(second) && ReferenceEquals(overlay.Second, second);
+            }
+            await CaptureScreenshotAsync($"{shot}_manual_selection.png");
+            input.KeyEvent(Key.Alt, false);
+            nextSend = Time.GetTicksMsec() + 1700;
+            input.Move(Vector2.One, false);
+            await DelaySeconds(0.35);
+            bool received = await Check(first, second, 0, receiverShot);
+            Entry.Logger.Info($"[TestHarness] Mark {MarkKey(first)}->{MarkKey(second)} picked={picked}, received={received}, local={MarkKey(overlay.First)}->{MarkKey(overlay.Second)}");
+            return picked && received;
+        }
+
+        try
+        {
+            await RunTc49GuideAsync(overlay, input, theirPotion);
+            await RunTc63AudienceAsync(overlay, input, mine, theirs, other, peers);
+            bool ordinary = input.Click(theirs, false) && !overlay.IsShowing && !overlay.IsSelecting;
+            input.KeyEvent(Key.Alt, true);
+            bool escape = input.Click(theirs) && overlay.IsSelecting && ReferenceEquals(overlay.First, theirs);
+            input.KeyEvent(Key.Escape, true);
+            input.KeyEvent(Key.Escape, false);
+            input.KeyEvent(Key.Alt, false);
+            escape &= !overlay.IsSelecting && !overlay.IsShowing && !MultiplayerHudGuard.IsScreenObscuringHud();
+            input.KeyEvent(Key.Alt, true);
+            bool blank = input.Click(myPotion) && overlay.IsSelecting && ReferenceEquals(overlay.First, myPotion);
+            input.Click(null);
+            input.KeyEvent(Key.Alt, false);
+            await DelaySeconds(0.25);
+            bool quiet = await Check(null, null, -1);
+            RecordResult("TC-41", names[0], ordinary && escape && blank && quiet,
+                $"ordinary={ordinary}, escape={escape}, blank={blank}, noSend={quiet}");
+
+            bool singleCard = await Send(theirs, null, 36, 37);
+            bool singlePotion = await Send(myPotion, null, 38, 39);
+            RecordResult("TC-42", names[1], singleCard && singlePotion,
+                $"card={singleCard}, potion={singlePotion}, compatible={compatible}");
+
+            bool cards = await Send(theirs, mine, 46);
+            bool potions = await Send(theirPotion, myPotion, 47);
+            bool unchanged = me.Potions.Contains(myPotion) && teammate.Potions.Contains(theirPotion)
+                && me.PlayerCombatState!.Hand.Cards.Contains(mine) && teammate.PlayerCombatState!.Hand.Cards.Contains(theirs);
+            RecordResult("TC-43", names[2], cards && potions && unchanged,
+                $"cards={cards}, potions={potions}, noPlay={unchanged}");
+
+            bool handoffCard = false, handoffPotion = false;
+            async Task<bool> Progress(AbstractModel first, AbstractModel second, int selection, int receiver)
+            {
+                bool accepted = await Send(first, second, selection, receiver);
+                bool waiting = !overlay.HandoffActive && overlay.CompletedSteps == 0;
+                var blockBefore = me.Creature.Block;
+                bool used = await CheckPingClientsAsync(peers, $"MARK_USE:{other}:{host}:{first.Id.Entry}");
+                // Observe the pulse before waiting for all clients and the action queue to settle.
+                bool pulse = await WaitUntilAsync(() => overlay.HandoffActive, timeoutSec: 3)
+                    && overlay.CompletedSteps == 1 && ReferenceEquals(overlay.Second, second)
+                    && ManualMarkOverlay.TryGetBounds(second, out _)
+                    && CollectVisibleTexts(overlay).Contains(ShowMoreText.Get("mark_your_turn"));
+                await DelaySeconds(0.09);
+                await CaptureScreenshotAsync(second == mine ? "70_mark_handoff_card.png" : "71_mark_handoff_potion.png");
+                bool advanced = await WaitUntilAsync(() => overlay.CompletedSteps == 1
+                    && !RunManager.Instance.ActionExecutor.IsRunning, timeoutSec: 4);
+                bool confirmed = await Check(first, second, 1, receiver + 2);
+                await CaptureScreenshotAsync($"{receiver + 1}_manual_progress.png");
+                bool firstApplied = first == theirPotion
+                    ? !teammate.Potions.Contains(theirPotion) && me.Creature.Block > blockBefore
+                    : !teammate.PlayerCombatState!.Hand.Cards.Contains(theirs);
+                bool settled = await WaitUntilAsync(() => !overlay.HandoffActive, timeoutSec: 1.5)
+                    && overlay.IsShowing && overlay.CompletedSteps == 1;
+                bool handoff = waiting && pulse && settled && firstApplied && confirmed;
+                if (second == mine) handoffCard = handoff;
+                else handoffPotion = handoff;
+                Entry.Logger.Info($"[TestHarness] TC-51 {second.Id.Entry}: waiting={waiting}, pulse={pulse}, settled={settled}, firstApplied={firstApplied}, remote={confirmed}");
+                var blockAfterFirst = me.Creature.Block;
+                bool played = false;
+                if (second == mine && mine.CanPlay()) played = mine.TryManualPlay(null);
+                else if (second == myPotion && me.Potions.Contains(myPotion) && myPotion.IsValidTarget(me.Creature))
+                {
+                    myPotion.EnqueueManualUse(me.Creature);
+                    played = true;
+                }
+                bool completed = await WaitUntilAsync(() => overlay.CompletedSteps == 2, timeoutSec: 4);
+                var screenshot = CaptureScreenshotAsync($"{receiver + 3}_manual_complete.png");
+                bool bothDone = await Check(first, second, 2);
+                await screenshot;
+                bool closed = await WaitUntilAsync(() => !overlay.IsShowing, timeoutSec: 2);
+                await DelaySeconds(0.25);
+                bool cleared = await Check(null, null, -1);
+                bool secondApplied = me.Creature.Block > blockAfterFirst
+                    && (second == mine ? !me.PlayerCombatState!.Hand.Cards.Contains(mine) : !me.Potions.Contains(myPotion));
+                Entry.Logger.Info($"[TestHarness] TC-44 {first.Id.Entry}: accepted={accepted}, used={used}, advanced={advanced}, remote={confirmed}, first={firstApplied}, played={played}, completed={completed}, bothDone={bothDone}, closed={closed}, cleared={cleared}, second={secondApplied}");
+                return accepted && used && advanced && confirmed && firstApplied && played
+                    && completed && bothDone && closed && cleared && secondApplied;
+            }
+            bool potionFirst = await Progress(theirPotion, mine, 41, 42);
+            bool cardFirst = await Progress(theirs, myPotion, 48, 49);
+            RecordResult("TC-44", names[3], potionFirst && cardFirst && IsPlayPhase(),
+                $"potionFirst={potionFirst}, cardFirst={cardFirst}");
+            RecordResult("TC-51", HandoffCase, handoffCard && handoffPotion,
+                $"toCard={handoffCard}, toPotion={handoffPotion}");
+        }
+        finally
+        {
+            input.KeyEvent(Key.Alt, false);
+            input.Move(Vector2.One, false);
+        }
+    }
+
+    private const string AudienceCase = "松开 Alt 前预告实际收件人";
+
+    private async Task RunTc63AudienceAsync(ManualMarkOverlay overlay, MarkInput input, CardModel mine, CardModel theirs,
+        ulong teammate, ulong[] peers)
+    {
+        bool Audience(params ulong[] expected) =>
+            overlay.DraftPeers.Where(p => p.CanReceive).Select(p => p.Player.NetId).ToHashSet().SetEquals(expected);
+        void Cancel()
+        {
+            input.KeyEvent(Key.Escape, true);
+            input.KeyEvent(Key.Escape, false);
+            input.KeyEvent(Key.Alt, false);
+            input.Move(Vector2.One, false);
+        }
+        bool incompatible = true;
+        try
+        {
+            var compatible = peers.Where(RunEventHub.CanPing).ToArray();
+            input.KeyEvent(Key.Alt, true);
+            await DelaySeconds(0.18);
+            bool initial = overlay.IsSelecting && overlay.DraftPeers.Count == peers.Length && Audience(compatible)
+                && FindNodeByName(overlay, "MarkAudience") is Control { MouseFilter: Control.MouseFilterEnum.Ignore }
+                && CollectVisibleTexts(overlay).Contains(ShowMoreText.Get("mark_can_send"));
+            await CaptureScreenshotAsync("82_mark_connections.png");
+            bool broadcast = input.Click(mine) && Audience(compatible);
+            bool directed = input.Click(theirs) && Audience(teammate)
+                && CollectVisibleTexts(overlay).Contains(ShowMoreText.Get("mark_will_send"));
+            await CaptureScreenshotAsync("83_mark_directed.png");
+            Cancel();
+            if (ulong.TryParse(CommandLineHelper.GetValue("cardreminder-test-unsupported-peer"), out ulong unready))
+            {
+                input.KeyEvent(Key.Alt, true);
+                incompatible = PingHandCard(unready, "DEFLECT") is { } rejected && input.Click(rejected)
+                    && Audience() && overlay.DraftPeers.Any(p => p.Player.NetId == unready && p.Intended
+                        && p.Connection == MarkConnection.Mismatch)
+                    && CollectVisibleTexts(overlay).Contains(ShowMoreText.Get("mark_draft_local"));
+                await CaptureScreenshotAsync("84_mark_local_only.png");
+                Cancel();
+            }
+            bool cleared = !overlay.IsSelecting && !overlay.IsShowing && overlay.DraftPeers.Count == 0;
+            RecordResult("TC-63", AudienceCase, initial && broadcast && directed && incompatible && cleared,
+                $"initial={initial}, ready={compatible.Length}/{peers.Length}, broadcast={broadcast}, directed={directed}, mismatch={incompatible}, cleared={cleared}");
+        }
+        finally
+        {
+            if (overlay.IsSelecting) Cancel();
+        }
+    }
+
+    private async Task RunEnemyMarksAsync()
+    {
+        const string cardCase = "手牌指向指定敌人";
+        const string potionCase = "队友火焰药水指向指定敌人";
+        const string wrongCase = "命中另一只同名敌人不算完成";
+        const string areaCase = "群攻标记重点目标仍命中全体";
+        const string lockCase = "敌人改选重新锁定与发送流光";
+        void Missing(string why)
+        {
+            RecordResult("TC-45", cardCase, false, why);
+            RecordResult("TC-46", potionCase, false, why);
+            RecordResult("TC-47", wrongCase, false, why);
+            RecordResult("TC-48", areaCase, false, why);
+            RecordResult("TC-50", lockCase, false, why);
+        }
+
+        // Use the game's networked fight command to guarantee two enemies with the same name.
+        ExecuteLocalConsole("win");
+        await WaitForAllPlayersAsync("WAIT_REWARDS", IsRewardScreenReady);
+        await DelaySeconds(0.8);
+        ExecuteLocalConsole("fight TOADPOLES_WEAK 45");
+        await WaitForAllPlayersAsync("WAIT_PLAY_PHASE", IsPlayPhase);
+        CloseCombatTutorial();
+        // Let the first-turn announcement fade before photographing the first connection.
+        await DelaySeconds(3.2);
+        var run = RunManager.Instance.DebugOnlyGetState();
+        var me = LocalContext.GetMe(run);
+        var teammate = run?.Players.FirstOrDefault(p => p != me && RunEventHub.CanPing(p.NetId));
+        if (me?.PlayerCombatState == null || me.Creature.CombatState is not { } combat
+            || teammate?.Potions.FirstOrDefault(p => p.Id.Entry == "FIRE_POTION") is not { } fire
+            || MarkOverlay is not { } overlay)
+        {
+            Missing("Missing local combat, compatible peer, FIRE_POTION or manual overlay.");
+            return;
+        }
+        var enemies = combat.HittableEnemies.Where(e => e.IsAlive).OrderBy(e => e.CombatId).ToArray();
+        if (enemies.Length != 2 || enemies[0].Name != enemies[1].Name || enemies.Any(e => e.CombatId == null)
+            || enemies[0].CombatId == enemies[1].CombatId)
+        {
+            Missing("Expected two same-name enemies with distinct combat IDs.");
+            return;
+        }
+        var peers = run!.Players.Select(p => p.NetId).Where(id => id != me.NetId).ToArray();
+        string compatible = string.Join(",", peers.Where(RunEventHub.CanPing));
+        var input = new MarkInput(overlay);
+        ulong nextSend = 0;
+
+        async Task Exercise(string id, string name, uint hostShot, string entry, Creature marked, Creature? actualTarget)
+        {
+            bool potion = entry == "FIRE_POTION";
+            bool area = actualTarget == null;
+            bool wrong = !area && !ReferenceEquals(marked, actualTarget);
+            Creature hit = actualTarget ?? marked;
+            AbstractModel item;
+            if (potion)
+            {
+                item = fire;
+            }
+            else
+            {
+                // The newly added card is on the exposed edge of the native hand.
+                ExecuteLocalConsole($"card {entry}");
+                await DelaySeconds(0.65);
+                if (me.PlayerCombatState.Hand.Cards.LastOrDefault(c => c.Id.Entry == entry
+                    && (area ? c.TargetType == TargetType.AllEnemies && c.CanPlay() : c.CanPlayTargeting(hit)))
+                    is not { } attack)
+                {
+                    RecordResult(id, name, false, $"No playable {entry}.");
+                    return;
+                }
+                item = attack;
+            }
+
+            string key = MarkKey(item);
+            string audience = potion ? teammate.NetId.ToString() : compatible;
+            Task<bool> CheckClients(int step, uint shot = 0) => CheckPingClientsAsync(peers,
+                $"MARK_CHECK:{me.NetId}:{audience}:{key}:-:{step}:{shot}:{marked.CombatId}:{(wrong ? "wrong" : "hit")}");
+            ulong now = Time.GetTicksMsec();
+            if (now < nextSend) await DelaySeconds((nextSend - now) / 1000.0);
+            int hp = hit.CurrentHp;
+            Creature other = enemies.Single(e => !ReferenceEquals(e, hit));
+            int otherHp = other.CurrentHp;
+            input.KeyEvent(Key.Alt, true);
+            bool picked = input.Click(item) && overlay.IsSelecting && ReferenceEquals(overlay.First, item);
+            bool initialLock = false, firstSettled = false;
+            if (potion)
+            {
+                // Change the draft target without releasing Alt. Only the final choice should be sent.
+                picked &= input.ClickEnemy(other) && ReferenceEquals(overlay.Target, other)
+                    && overlay.IsSelecting && ReferenceEquals(overlay.First, item) && overlay.Second == null;
+                initialLock = overlay.EnemyLockActive && !overlay.ConnectorSweepActive;
+                firstSettled = await WaitUntilAsync(() => !overlay.EnemyLockActive, 0.85);
+            }
+            picked &= input.ClickEnemy(marked) && ReferenceEquals(overlay.Target, marked) && overlay.Second == null;
+            bool relocked = overlay.EnemyLockActive && !overlay.ConnectorSweepActive;
+            // Move off the monster so its native intent tooltip doesn't hide its neighbour.
+            input.Move(overlay.GetViewport().GetVisibleRect().Size * new Vector2(0.52f, 0.4f), true);
+            if (potion) await CaptureScreenshotAsync("68_mark_enemy_lock.png");
+            await DelaySeconds(0.25);
+            await CaptureScreenshotAsync($"{hostShot}_enemy_selection.png");
+            input.KeyEvent(Key.Alt, false);
+            bool sweeping = overlay.ConnectorSweepActive && !overlay.IsSelecting;
+            nextSend = Time.GetTicksMsec() + 1700;
+            input.Move(Vector2.One, false);
+            if (potion)
+            {
+                await DelaySeconds(0.24);
+                await CaptureScreenshotAsync("69_mark_enemy_sweep.png");
+            }
+            await DelaySeconds(0.35);
+            bool displayed = MarkMatches(overlay, me.NetId, key, "-", 0, marked.CombatId)
+                && ReferenceEquals(overlay.First, item) && ReferenceEquals(overlay.Target, marked);
+            bool received = await CheckClients(0, hostShot + 1);
+            await DelaySeconds(0.15);
+            bool noPlay = hit.CurrentHp == hp && other.CurrentHp == otherHp
+                && (potion ? teammate.Potions.Contains(fire) : me.PlayerCombatState.Hand.Cards.Contains((CardModel)item));
+            if (potion)
+            {
+                bool settledMotion = !overlay.EnemyLockActive && !overlay.ConnectorSweepActive
+                    && overlay.IsShowing && ReferenceEquals(overlay.Target, marked);
+                RecordResult("TC-50", lockCase, picked && initialLock && firstSettled && relocked && sweeping
+                    && settledMotion && received && noPlay,
+                    $"initialLock={initialLock}, firstSettled={firstSettled}, relocked={relocked}, sweeping={sweeping}, settled={settledMotion}, received={received}, noPlay={noPlay}");
+            }
+            _wrongEnemyCompleted = false;
+            _wrongEnemyWatch = wrong ? overlay : null;
+            bool used = potion
+                ? await CheckPingClientsAsync(peers, $"MARK_USE:{teammate.NetId}:{hit.CombatId}:FIRE_POTION")
+                : ((CardModel)item).TryManualPlay(actualTarget);
+            bool settled = await WaitUntilAsync(() => hit.CurrentHp < hp && (!area || other.CurrentHp < otherHp) && (wrong
+                ? !overlay.IsShowing
+                : MarkMatches(overlay, me.NetId, key, "-", 1, marked.CombatId)), timeoutSec: 4);
+            var screenshot = CaptureScreenshotAsync($"{hostShot + 2}_enemy_result.png");
+            bool confirmed = await CheckClients(wrong ? -1 : 1);
+            await screenshot;
+            bool closed = await WaitUntilAsync(() => !overlay.IsShowing && !RunManager.Instance.ActionExecutor.IsRunning, timeoutSec: 3);
+            bool correct = hit.CurrentHp < hp && (area ? other.CurrentHp < otherHp : other.CurrentHp == otherHp)
+                && !_wrongEnemyCompleted
+                && (potion ? !teammate.Potions.Contains(fire) : !me.PlayerCombatState.Hand.Cards.Contains((CardModel)item));
+            _wrongEnemyWatch = null;
+            RecordResult(id, name, picked && displayed && received && noPlay && used && settled && confirmed
+                && closed && correct && _markSenders.Count == 0,
+                $"item={key}, target={marked.CombatId}, actual={actualTarget?.CombatId?.ToString() ?? "all"}, sameName=True, picked={picked}, displayed={displayed}, received={received}, noPlay={noPlay}, used={used}, settled={settled}, confirmed={confirmed}, closed={closed}, correct={correct}, hp={hp}->{hit.CurrentHp}, other={otherHp}->{other.CurrentHp}");
+        }
+
+        try
+        {
+            await Exercise("TC-45", cardCase, 53, "STRIKE_IRONCLAD", enemies[0], enemies[0]);
+            await Exercise("TC-46", potionCase, 56, "FIRE_POTION", enemies[1], enemies[1]);
+            await Exercise("TC-47", wrongCase, 59, "STRIKE_IRONCLAD", enemies[0], enemies[1]);
+            await Exercise("TC-48", areaCase, 62, "THUNDERCLAP", enemies[0], null);
+        }
+        finally
+        {
+            _wrongEnemyWatch = null;
+            input.KeyEvent(Key.Alt, false);
+            input.Move(Vector2.One, false);
+        }
+    }
+
+    private const string TargetHoverCase = "悬停配合建议仅标出有效敌人，移开即清除";
+
+    private async Task<bool> CheckTc57TargetHoverAsync(CardModel strike, Creature[] expected, string shot)
+    {
+        bool Missing(string why)
+        {
+            Entry.Logger.Warn($"[TestHarness] TC-57 {shot}: {why}");
+            return false;
+        }
+        if (HandHolder(strike) is not { } holder || NRun.Instance?.GlobalUi is not { } ui
+            || FindNodeOfType<HandComboPreview>(ui) is not { } panel
+            || FindNodeOfType<ComboTargetOverlay>(panel) is not { } overlay)
+            return Missing("Missing Strike holder, preview or target overlay.");
+        var viewport = panel.GetViewport();
+        void Move(Vector2 point) => viewport.PushInput(
+            new InputEventMouseMotion { Position = point, GlobalPosition = point }, true);
+        bool Clear() => !overlay.IsVisibleInTree() && overlay.DrawnTargets.Count == 0;
+        bool focused = true;
+        try
+        {
+            holder.Call(NHandCardHolder.MethodName.OnFocus);
+            await DelaySeconds(0.8);
+            var combo = ReminderRuleEngine.Default.CollectHandCombos(strike).FirstOrDefault(c =>
+                c.Reason == "combo_tracking" && c.First.Id.Entry == "NEUTRALIZE"
+                && c.Second == strike && RunEventHub.CanPing(c.Teammate.NetId));
+            if (combo == null) return Missing("No compatible Neutralize -> Strike suggestion.");
+            if (!Clear() || combo.Targets.Count != expected.Length || !combo.Targets.ToHashSet().SetEquals(expected))
+                return Missing($"before hover: clear={Clear()}, expected={expected.Length}, model={combo.Targets.Count}");
+
+            // Match both rendered step labels, not the first clickable suggestion.
+            string format = ShowMoreText.Get("combo_step");
+            string first = string.Format(format, MultiplayerPlayerInfo.GetPlayerDisplayName(combo.Teammate), combo.First.Title);
+            string second = string.Format(format, ShowMoreText.Get("combo_you"), strike.Title);
+            var button = FindAllNodesOfType<Button>(panel).FirstOrDefault(b =>
+            {
+                if (b.Name != "ComboPingButton" || !b.IsVisibleInTree() || b.Disabled) return false;
+                var labels = FindAllNodesOfType<Label>(b.GetParent()).Where(l => l.IsVisibleInTree()).Select(l => l.Text);
+                return labels.Contains(first) && labels.Contains(second);
+            });
+            if (button == null) return Missing($"Missing row {first} -> {second}.");
+            holder.Call(NHandCardHolder.MethodName.OnUnfocus);
+            focused = false;
+            await DelaySeconds(0.1);
+            if (!GodotObject.IsInstanceValid(button) || !button.IsVisibleInTree())
+                return Missing("Suggestion closed before cursor reached it.");
+            // TC-38 has already entered this viewport. Send the movement without a second entry.
+            Move(button.GetGlobalTransformWithCanvas() * (button.Size * 0.5f));
+            bool drawn = await WaitUntilAsync(() => viewport.GuiGetHoveredControl() == button
+                && overlay.IsVisibleInTree() && overlay.MouseFilter == Control.MouseFilterEnum.Ignore
+                && overlay.DrawnTargets.SequenceEqual(combo.Targets), timeoutSec: 1.2);
+            await CaptureScreenshotAsync(shot);
+            string ids = string.Join(",", overlay.DrawnTargets.Select(e => e.CombatId));
+            Move(Vector2.One);
+            bool cleared = await WaitUntilAsync(() => Clear() && !panel.IsVisibleInTree() && HighlightsCleared(), 1.5);
+            if (expected.Length == 1) await CaptureScreenshotAsync("76_combo_targets_cleared.png");
+            Entry.Logger.Info($"[TestHarness] TC-57 {first} -> {second}, expected={expected.Length}, "
+                + $"drawn={drawn} [{ids}], cleared={cleared}");
+            return drawn && cleared && IsPlayPhase() && strike.Owner.PlayerCombatState!.Hand.Cards.Contains(strike)
+                && combo.First.Owner.PlayerCombatState!.Hand.Cards.Contains(combo.First);
+        }
+        finally
+        {
+            if (focused) holder.Call(NHandCardHolder.MethodName.OnUnfocus);
+            Move(Vector2.One);
+        }
+    }
+
+    private async Task RunTc54LiveTargetsAsync()
+    {
+        const string name = "两个目标分别有神器和虚弱，力量可让零格挡撞击受益";
+        var me = LocalContext.GetMe(RunManager.Instance.DebugOnlyGetState());
+        if (me?.Creature.CombatState is not { } combat
+            // TC-46 and TC-47 may leave one enemy with only 16 HP. Reserve the
+            // healthier enemy for the positive check so overkill cannot mask Tracking.
+            || combat.HittableEnemies.Where(e => e.IsAlive).OrderBy(e => e.CurrentHp).ToArray()
+                is not [var wounded, var healthy])
+        {
+            RecordResult("TC-54", name, false, "Need the two living enemies from TC-48.");
+            RecordResult("TC-57", TargetHoverCase, false, "Need the two living enemies from TC-48.");
+            return;
+        }
+
+        int Index(Creature creature) => combat.Creatures.ToList().IndexOf(creature);
+        ExecuteLocalConsole("energy 5");
+        ExecuteLocalConsole("card BODY_SLAM");
+        ExecuteLocalConsole("card STRIKE_IRONCLAD");
+        ExecuteLocalConsole($"power {ModelDb.Power<TrackingPower>().Id.Entry} 50 {Index(me.Creature)}");
+        await SendClientCommandAsync("CMD:card NEUTRALIZE");
+        if (!await WaitUntilAsync(() => me.Creature.HasPower<TrackingPower>()
+                && VisibleRemoteSlots("NEUTRALIZE").Length > 0 && !RunManager.Instance.ActionExecutor.IsRunning, 4)
+            || LocalHandCard("STRIKE_IRONCLAD") is not { } strike || LocalHandCard("BODY_SLAM") is not { } slam
+            || VisibleRemoteSlots("NEUTRALIZE")[0].CardModel is not { } weak)
+        {
+            RecordResult("TC-54", name, false, "Missing Tracking, Strike, Body Slam or Neutralize.");
+            RecordResult("TC-57", TargetHoverCase, false, "Missing Tracking, Strike, Body Slam or Neutralize.");
+            return;
+        }
+
+        var engine = ReminderRuleEngine.Default;
+        bool Pair(CardModel attack) => engine.FindHandCombo(weak, attack)?.Reason == "combo_tracking";
+        bool Reminder(Creature target) => engine.CollectTeammateDebuffs(combat, me, target, true, strike)
+            .Any(row => row.Debuffs.Any(effect => effect.PowerId == SynergyCatalog.WeakPowerId));
+        bool start = me.Creature.Block == 0 && Pair(strike) && !Pair(slam);
+        // At base Strength even the less healthy enemy survives the unboosted 4 + 9 damage.
+        bool both = await CheckTc57TargetHoverAsync(strike, [wounded, healthy], "74_combo_targets_both.png");
+        ExecuteLocalConsole($"power {ModelDb.Power<StrengthPower>().Id.Entry} 4 {Index(me.Creature)}");
+        bool powered = await WaitUntilAsync(() => me.Creature.GetPowerAmount<StrengthPower>() == 4
+            && !RunManager.Instance.ActionExecutor.IsRunning, 4);
+        // Both targets are Vulnerable from Thunderclap. Neutralize hits for 4,
+        // then Strike for 15 before Tracking. An already lethal pair has no gain.
+        bool lethalCheck = powered && healthy.CurrentHp > 19 && Reminder(healthy)
+            && (wounded.CurrentHp > 19 || !Reminder(wounded));
+        ExecuteLocalConsole($"power {ModelDb.Power<ArtifactPower>().Id.Entry} 1 {Index(wounded)}");
+        bool ready = await WaitUntilAsync(() => me.Creature.GetPowerAmount<StrengthPower>() == 4
+            && wounded.HasPower<ArtifactPower>() && !RunManager.Instance.ActionExecutor.IsRunning, 4);
+        bool strength = ready && me.Creature.Block == 0 && Pair(slam);
+        bool oneTarget = Pair(strike) && !Reminder(wounded) && Reminder(healthy);
+        bool filtered = await CheckTc57TargetHoverAsync(strike, [healthy], "75_combo_targets_valid.png");
+        RecordResult("TC-57", TargetHoverCase, both && filtered,
+            $"bothAndCleared={both}, eligibleOnlyAndCleared={filtered}, eligible={healthy.CombatId}, artifact={wounded.CombatId}");
+        ExecuteLocalConsole($"power {ModelDb.Power<WeakPower>().Id.Entry} 2 {Index(healthy)}");
+        bool covered = await WaitUntilAsync(() => healthy.HasPower<WeakPower>()
+            && !RunManager.Instance.ActionExecutor.IsRunning, 4);
+        bool noTarget = covered && !Pair(strike) && !Pair(slam) && !Reminder(wounded) && !Reminder(healthy);
+        RecordResult("TC-54", name, start && strength && lethalCheck && oneTarget && noTarget,
+            $"initial={start}, strength={strength}, hp={wounded.CurrentHp}/{healthy.CurrentHp}, "
+            + $"lethalCheck={lethalCheck}, oneTarget={oneTarget}, noTarget={noTarget}");
+    }
+
+    private async Task RunTc58BlockBenefitAsync()
+    {
+        const string name = "托举接巩固的格挡预测与实际结算";
+        ExecuteLocalConsole("card ENTRENCH");
+        await SendClientCommandAsync("CMD:card LIFT");
+        if (!await WaitUntilAsync(() => HandHolder(LocalHandCard("ENTRENCH")) != null
+                && VisibleRemoteSlots("LIFT").Length == _expectedPlayers - 1 && !RunManager.Instance.ActionExecutor.IsRunning, 4)
+            || LocalHandCard("ENTRENCH") is not { } card || HandHolder(card) is not { } holder
+            || NRun.Instance?.GlobalUi is not { } ui || FindNodeOfType<HandComboPreview>(ui) is not { } panel)
+        {
+            RecordResult("TC-58", name, false, "Missing Entrench or Lift.");
+            return;
+        }
+        var me = card.Owner;
+        int initial = me.Creature.Block;
+        var pair = ReminderRuleEngine.Default.CollectHandCombos(card).FirstOrDefault(c => c.First.Id.Entry == "LIFT");
+        if (pair?.Benefit is not { Kind: ComboBenefitKind.Block, Amount: 22 } gain || pair.Targets.Count != 0)
+        {
+            RecordResult("TC-58", name, false, $"Unexpected prediction {pair?.Benefit}, targets={pair?.Targets.Count}.");
+            return;
+        }
+        holder.Call(NHandCardHolder.MethodName.OnFocus);
+        await DelaySeconds(0.85);
+        bool visible = FindAllNodesOfType<Label>(panel).Any(label => label.Name == "ComboBenefit"
+            && label.IsVisibleInTree() && label.Text == string.Format(ShowMoreText.Get("combo_gain_block"), 22));
+        await CaptureScreenshotAsync("77_combo_block_gain.png");
+        holder.Call(NHandCardHolder.MethodName.OnUnfocus);
+        var peers = me.Creature.CombatState!.Players.Where(p => p != me).Select(p => p.NetId).ToArray();
+        bool lifted = await CheckPingClientsAsync(peers, $"MARK_USE:{pair.First.Owner.NetId}:{me.NetId}:LIFT")
+            && await WaitUntilAsync(() => me.Creature.Block == initial + 11 && !RunManager.Instance.ActionExecutor.IsRunning, 4);
+        bool doubled = lifted && card.TryManualPlay(null)
+            && await WaitUntilAsync(() => me.Creature.Block == initial * 2 + gain.Amount
+                && !RunManager.Instance.ActionExecutor.IsRunning, 4);
+        await CaptureScreenshotAsync("78_combo_block_resolved.png");
+        RecordResult("TC-58", name, initial == 0 && visible && lifted && doubled,
+            $"initial={initial}, displayed={visible}, lift={lifted}, prediction={gain.Amount}, final={me.Creature.Block}");
+    }
+
+    private async Task RunDecisiveCombosAsync()
+    {
+        const string killCase = "击杀优先于更高增伤，双方实际出牌击杀";
+        const string guardCase = "以当回合攻击意图和后手生命值判断防致命";
+        ExecuteLocalConsole("win");
+        await WaitForAllPlayersAsync("WAIT_REWARDS", IsRewardScreenReady);
+        await DelaySeconds(0.8);
+        ExecuteLocalConsole("fight TOADPOLES_WEAK 45");
+        await WaitForAllPlayersAsync("WAIT_PLAY_PHASE", IsPlayPhase);
+        CloseCombatTutorial();
+        await DelaySeconds(1);
+        var me = LocalContext.GetMe(RunManager.Instance.DebugOnlyGetState())!;
+        var combat = me.Creature.CombatState!;
+        var enemies = combat.HittableEnemies.OrderBy(c => c.CombatId).ToArray();
+        var victim = enemies[0];
+        int Index(Creature c) => combat.Creatures.ToList().IndexOf(c);
+        ExecuteLocalConsole($"damage {victim.CurrentHp - 15} {Index(victim)}");
+        ExecuteLocalConsole("card ANGER");
+        if (LocalHandCard("DEFEND_IRONCLAD") == null) ExecuteLocalConsole("card DEFEND_IRONCLAD");
+        foreach (string entry in new[] { "BASH", "ONE_FOR_ALL", "ENRAPTURE" })
+            await SendClientCommandAsync($"CMD:card {entry}");
+        if (!await WaitUntilAsync(() => victim.CurrentHp == 15 && !RunManager.Instance.ActionExecutor.IsRunning
+                && VisibleRemoteSlots("ENRAPTURE").Length == _expectedPlayers - 1
+                && HandHolder(LocalHandCard("ANGER")) != null, 5)
+            || LocalHandCard("ANGER") is not { } anger || HandHolder(anger) is not { } attack
+            || LocalHandCard("DEFEND_IRONCLAD") is not { } defend || HandHolder(defend) is not { } defense
+            || NRun.Instance?.GlobalUi is not { } ui || FindNodeOfType<HandComboPreview>(ui) is not { } panel)
+        {
+            RecordResult("TC-66", killCase, false, "Missing encounter, cards or panel.");
+            RecordResult("TC-67", guardCase, false, "Missing encounter, cards or panel.");
+            return;
+        }
+        await DelaySeconds(1.5);
+        bool Outcome(string key) => FindAllNodesOfType<Label>(panel).Any(l =>
+            l.Name == "ComboOutcome" && l.IsVisibleInTree() && l.Text == ShowMoreText.Get(key));
+        // With 15 HP remaining, Bash (8) then Anger (6 -> 9) adds only 1 non-overkill
+        // damage, yet beats the 6 extra damage from Enrapture which would leave 3 HP.
+        attack.Call(NHandCardHolder.MethodName.OnFocus);
+        await DelaySeconds(0.85);
+        var matches = ReminderRuleEngine.Default.CollectHandCombos(anger);
+        var kill = matches.FirstOrDefault();
+        bool sorted = kill?.First.Id.Entry == "BASH" && kill.Benefit is { Amount: 1, EnablesKill: true }
+            && ReferenceEquals(kill.Targets.FirstOrDefault(), victim) && Outcome("combo_kill")
+            && matches.Any(c => c.Reason == "combo_vigor" && c.Benefit is { Amount: 6, EnablesKill: false });
+        await CaptureScreenshotAsync("85_finishing_combo.png");
+        attack.Call(NHandCardHolder.MethodName.OnUnfocus);
+        await WaitUntilAsync(HighlightsCleared, 1.5);
+
+        // Read the game's own intent display (the local player is the block recipient).
+        int incoming = enemies.Sum(enemy => enemy.Monster!.NextMove.Intents.OfType<AttackIntent>()
+            .Sum(intent => intent.GetTotalDamage(combat.Players.Select(p => p.Creature), enemy)));
+        int hp = incoming - 5;
+        bool healthy = ReminderRuleEngine.Default.CollectHandCombos(defend)
+            .Any(c => c.Reason == "combo_stretch" && c.Benefit is { Amount: 6, PreventsDeath: false });
+        bool critical = false;
+        if (hp > 0 && hp < me.Creature.CurrentHp)
+        {
+            ExecuteLocalConsole($"damage {me.Creature.CurrentHp - hp} {Index(me.Creature)}");
+            if (await WaitUntilAsync(() => me.Creature.CurrentHp == hp && !RunManager.Instance.ActionExecutor.IsRunning, 4))
+            {
+                defense.Call(NHandCardHolder.MethodName.OnFocus);
+                await DelaySeconds(0.85);
+                var save = ReminderRuleEngine.Default.CollectHandCombos(defend).FirstOrDefault();
+                critical = save?.Benefit is { Amount: 6, PreventsDeath: true } && Outcome("combo_save");
+                await CaptureScreenshotAsync("86_survival_combo.png");
+                defense.Call(NHandCardHolder.MethodName.OnUnfocus);
+                await WaitUntilAsync(HighlightsCleared, 1.5);
+            }
+        }
+        RecordResult("TC-67", guardCase, healthy && critical,
+            $"incoming={incoming}, hp={me.Creature.CurrentHp}, normal5WouldBeLethal={critical}, noFalseAlarm={healthy}");
+
+        ulong[] peers = combat.Players.Where(p => p != me).Select(p => p.NetId).ToArray();
+        bool bash = sorted && await CheckPingClientsAsync(peers,
+            $"MARK_USE:{kill!.First.Owner.NetId}:{victim.CombatId}:BASH")
+            && await WaitUntilAsync(() => victim.CurrentHp == 7 && victim.HasPower<VulnerablePower>()
+                && !RunManager.Instance.ActionExecutor.IsRunning, 4);
+        bool finished = bash && anger.TryManualPlay(victim)
+            && await WaitUntilAsync(() => !victim.IsAlive && !RunManager.Instance.ActionExecutor.IsRunning, 4);
+        RecordResult("TC-66", killCase, sorted && bash && finished,
+            $"first={kill?.Reason}, gain={kill?.Benefit?.Amount}, lethalRanked={sorted}, afterBash7={bash}, killed={finished}");
     }
 
     private static string GetGlobalSettingsFilePath() => ProjectSettings.GlobalizePath(
@@ -2643,11 +4321,34 @@ public sealed partial class CardReminderTestHarness : Node
             }
         }
 
-        _lastProcessedClientCmd = nextSeq;
         string ackMsg;
         try
         {
-            if (raw.StartsWith("CMD:", StringComparison.Ordinal))
+            if (raw.StartsWith("MARK_CHECK:", StringComparison.Ordinal))
+            {
+                if (_markReadDeadline == 0) _markReadDeadline = Time.GetTicksMsec() + 1400;
+                string? result = InspectManualMark(raw, netService.NetId);
+                if (result == null) return;
+                ackMsg = result;
+            }
+            else if (raw.StartsWith("MARK_USE:", StringComparison.Ordinal))
+            {
+                ackMsg = UseMarkedItem(raw, netService.NetId);
+            }
+            else if (raw == "PING_RESET")
+            {
+                _comboPingSenders.Clear();
+                ackMsg = "OK";
+            }
+            else if (raw.StartsWith("PING_SEND:", StringComparison.Ordinal))
+            {
+                ackMsg = SendClientPing(raw, netService.NetId);
+            }
+            else if (raw.StartsWith("PING_CHECK:", StringComparison.Ordinal))
+            {
+                ackMsg = InspectComboPing(raw, netService.NetId);
+            }
+            else if (raw.StartsWith("CMD:", StringComparison.Ordinal))
             {
                 string cmd = raw[4..].Trim();
                 ackMsg = ExecuteLocalConsole(cmd);
@@ -2727,6 +4428,8 @@ public sealed partial class CardReminderTestHarness : Node
             Entry.Logger.Error($"[TestHarness-Client] IPC '{raw}' failed: {ex}");
         }
 
+        _markReadDeadline = 0;
+        _lastProcessedClientCmd = nextSeq;
         WriteIpcMessage(ClientAckPath(nextSeq, netService.NetId), ackMsg);
     }
 

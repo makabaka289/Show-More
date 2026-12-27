@@ -21,5 +21,10 @@
     <Compile Include="../../Scripts/Debuffs/ReminderRuleLogic.cs" Link="Production/ReminderRuleLogic.cs" />
     <Compile Include="../../Scripts/Debuffs/ReminderTurnTracker.cs" Link="Production/ReminderTurnTracker.cs" />
     <Compile Include="../../Scripts/Hud/HudCardScale.cs" Link="Production/HudCardScale.cs" />
+    <Compile Include="../../Scripts/Hud/ComboPointerTravel.cs" Link="Production/ComboPointerTravel.cs" />
+    <Compile Include="../../Scripts/Hud/ManualMarkSteps.cs" Link="Production/ManualMarkSteps.cs" />
+    <Compile Include="../../Scripts/Hud/ManualMarkMotion.cs" Link="Production/ManualMarkMotion.cs" />
+    <Compile Include="../../Scripts/Integration/ComboPingPayload.cs" Link="Production/ComboPingPayload.cs" />
+    <Compile Include="../../Scripts/Integration/ManualMarkPayload.cs" Link="Production/ManualMarkPayload.cs" />
   </ItemGroup>
 </Project>

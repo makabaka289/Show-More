@@ -101,6 +101,30 @@ public sealed class ReminderRuleTests
             weakSpec.CombatCondition, new CombatSynergyContext(anyPlayerHasTracking)));
     }
 
+    [Theory]
+    [InlineData("SHOCKWAVE")]
+    [InlineData("UPPERCUT")]
+    [InlineData("COMET")]
+    [InlineData("FALLING_STAR")]
+    public void DualDebuffBadgesDoNotRequireTrackingButWeakSynergyDoes(string card)
+    {
+        string[] powers = [SynergyCatalog.VulnerablePowerId, SynergyCatalog.WeakPowerId];
+        var badges = powers.Where(power => SynergyCatalog.IsAutoDiscoveredEnemyPower(power)
+            && ReminderRuleLogic.CanSupplyEnemyPower(card, power)).ToArray();
+        Assert.Equal(powers, badges);
+        Assert.Equal(SynergyCatalog.VulnerablePowerId,
+            Assert.Single(badges, power => ReminderRuleLogic.IsActiveSynergy(power, default)));
+        Assert.All(badges, power => Assert.True(ReminderRuleLogic.IsActiveSynergy(power, new(true))));
+    }
+
+    [Fact]
+    public void ATooltipMentionOrAfflictionIsNotASourceOfWeakOrVulnerable()
+    {
+        Assert.False(ReminderRuleLogic.CanSupplyEnemyPower("DEBILITATE", SynergyCatalog.WeakPowerId));
+        Assert.False(ReminderRuleLogic.CanSupplyEnemyPower("DEBILITATE", SynergyCatalog.VulnerablePowerId));
+        Assert.False(ReminderRuleLogic.IsActiveSynergy("AFFLICTION.GALVANIZED", new(true)));
+    }
+
     [Fact]
     public void OneForAllMatchesOnlyZeroCostNonXAttacks()
     {

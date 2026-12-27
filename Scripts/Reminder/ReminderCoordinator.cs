@@ -17,7 +17,8 @@ internal sealed class ReminderCoordinator
         ICombatState Combat,
         int Round,
         int Turn,
-        bool PausePlay);
+        bool PausePlay,
+        TeammateDebuffSummary? Snapshot = null);
 
     private sealed record ActiveReminder(
         PlayCardDebuffReminder View, PlayContext Play, HashSet<(ulong PlayerId, string PowerId)> Keys, string? Language);
@@ -73,9 +74,18 @@ internal sealed class ReminderCoordinator
 
         try
         {
-            if (CapturePlay(card, target, pausePlay: false, out _) is { } play)
+            if (CapturePlay(card, target, pausePlay: false, out var context) is { } play)
             {
-                // Leave the native action enqueue path before inspecting teammate hands.
+                if (CardReminderSettings.ImportantRemindersOnly)
+                {
+                    if (!_rules.AllowsTrigger(play.PlayedFacts, CardReminderSettings.TriggerScope)) return;
+                    // Freeze the opportunity before the queued action consumes energy or changes the target.
+                    var best = _rules.BestMissedPlay(play.Combat, play.Owner, target, card, play.PlayedFacts,
+                        context, CardReminderSettings.ReminderOnlyPlayableDebuffs);
+                    if (best == null) return;
+                    play = play with { Snapshot = best };
+                }
+                // Never build the notification UI on the game's action enqueue path.
                 Callable.From(() => ShowPassive(play)).CallDeferred();
             }
         }
@@ -119,6 +129,7 @@ internal sealed class ReminderCoordinator
         => CardReminderSettings.EnablePlayCardReminder
             && CombatManager.Instance.IsInProgress
             && play.PausePlay == CardReminderSettings.InterceptFirstPlayOnReminder
+            && (play.PausePlay || CardReminderSettings.ImportantRemindersOnly == (play.Snapshot != null))
             && ReferenceEquals(play.Owner.Creature.CombatState, play.Combat)
             && play.Combat.CurrentSide == CombatSide.Player
             && play.Combat.RoundNumber == play.Round
@@ -235,8 +246,7 @@ internal sealed class ReminderCoordinator
             return;
         }
 
-        if (!CardReminderSettings.EnablePlayCardReminder
-            || active.Play.PausePlay != CardReminderSettings.InterceptFirstPlayOnReminder
+        if (!IsCurrent(active.Play)
             || !_rules.AllowsTrigger(active.Play.PlayedFacts, CardReminderSettings.TriggerScope))
         {
             DismissActive();
@@ -291,7 +301,11 @@ internal sealed class ReminderCoordinator
     }
 
     private List<TeammateDebuffSummary> CollectCurrent(PlayContext play, CombatSynergyContext? combatContext = null)
-        => _rules.CollectTeammateDebuffs(
+    {
+        if (play.Snapshot is { Missed: { } missed } summary)
+            return _rules.StillAvailable(missed, CardReminderSettings.ReminderOnlyPlayableDebuffs)
+                ? [summary] : [];
+        return _rules.CollectTeammateDebuffs(
             play.Combat,
             play.Owner,
             play.Target,
@@ -300,6 +314,7 @@ internal sealed class ReminderCoordinator
             CardReminderSettings.TriggerScope,
             play.PlayedFacts,
             combatContext);
+    }
 
     private void UpdateRows(ActiveReminder active, IReadOnlyList<TeammateDebuffSummary> current, bool force = false)
     {

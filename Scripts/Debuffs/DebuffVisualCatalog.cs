@@ -27,6 +27,37 @@ internal static class DebuffVisualCatalog
 
     private static Texture2D? _cachedMissingPowerIcon;
 
+    internal static Texture2D? ResolveComboIcon(HandCombo combo)
+    {
+        if (combo.Match.Effect is { } effect)
+        {
+            return effect.Icon;
+        }
+
+        // A gift can make a payoff card affordable even if its other synergies don't apply.
+        if (combo.EnergyAdjustment != 0)
+        {
+            return combo.Second.EnergyIcon;
+        }
+        if (!SynergyCatalog.TryGetPayoff(combo.Second.Id.Entry, out var payoff))
+        {
+            return null;
+        }
+        return payoff.Resource switch
+        {
+            ComboResource.SourceBlock or ComboResource.RecipientBlock =>
+                LoadComboTexture("res://images/ui/combat/block.png"),
+            ComboResource.AttackHit => LoadComboTexture("res://images/packed/statistics_screen/stats_swords.png"),
+            ComboResource.VulnerableStacks => ResolvePowerIcon(ModelDb.Power<VulnerablePower>(), null),
+            ComboResource.Poison => ResolvePowerIcon(ModelDb.Power<PoisonPower>(), null),
+            ComboResource.Doom => ResolvePowerIcon(ModelDb.Power<DoomPower>(), null),
+            _ => null
+        };
+    }
+
+    private static Texture2D? LoadComboTexture(string path)
+        => ResourceLoader.Exists(path) ? ResourceLoader.Load<Texture2D>(path) : null;
+
     public static Texture2D? ResolveMissingDebuffIcon()
     {
         if (_cachedMissingPowerIcon != null && GodotObject.IsInstanceValid(_cachedMissingPowerIcon))

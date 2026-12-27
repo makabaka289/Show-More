@@ -35,6 +35,7 @@ public sealed partial class TeammateResourceBar : HBoxContainer
 
     private readonly List<Control> _potionNodes = [];
     private readonly Dictionary<PotionModel, Control> _potionNodesByModel = new(ReferenceEqualityComparer.Instance);
+    internal IReadOnlyDictionary<PotionModel, Control> PotionHolders => _potionNodesByModel;
     private bool _hasInitializedPotions;
     private bool _isInteractable = true;
     private float _lastNotifiedWidth = -1f;
@@ -714,7 +715,7 @@ public sealed partial class TeammateResourceBar : HBoxContainer
                 || !holder.IsInsideTree()
                 || !holder.IsVisibleInTree()
                 || !_isInteractable
-                || NHoverTipSet.shouldBlockHoverTips
+                || ManualMarkOverlay.IsPicking || NHoverTipSet.shouldBlockHoverTips
                 || MultiplayerHudGuard.IsHudObscuredOrHidden())
             {
                 return;

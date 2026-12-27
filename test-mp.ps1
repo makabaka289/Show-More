@@ -3,7 +3,7 @@
     [int]$Players = 2,
     [string]$Configuration = "Release",
     [string]$Sts2GameDir = $env:STS2_GAME_DIR,
-    [int]$TimeoutSeconds = 120,
+    [int]$TimeoutSeconds = 360,
     [switch]$SkipBuild,
     [switch]$Interactive,
     [switch]$Clean

@@ -8,6 +8,8 @@ public sealed class CardReminderConfig
     internal const double DefaultHoverZoomDelaySeconds = 0.5;
     internal const double MaxHoverZoomDelaySeconds = 2.0;
     internal const bool DefaultShowComboPreview = true;
+    internal const string DefaultComboPreviewStyle = "icons";
+    internal const bool DefaultImportantOnly = true;
 
     public int SchemaVersion { get; set; } = CurrentSchemaVersion;
     public bool ShowGoldAndPotions { get; set; } = true;
@@ -17,6 +19,11 @@ public sealed class CardReminderConfig
     public bool HoverZoomEnabled { get; set; } = true;
     public double HoverZoomDelaySeconds { get; set; } = DefaultHoverZoomDelaySeconds;
     public bool? ShowComboPreview { get; set; } = DefaultShowComboPreview;
+    public string ComboPreviewStyle { get; set; } = DefaultComboPreviewStyle;
+    // Local onboarding history. Existing settings without this field get the guide once.
+    public bool ManualMarkGuideSeen { get; set; }
+    public bool ComboGuideSeen { get; set; }
+    public bool? ImportantRemindersOnly { get; set; } = DefaultImportantOnly;
     // Kept for v1 settings.json compatibility; v2 uses ReminderTriggerScope ("all" / "attack" / "skill" / "none").
     public bool EnablePlayCardReminder { get; set; } = true;
     // The legacy field was saved as true by default. Use a fresh opt-in so upgrades start in passive mode.
@@ -32,6 +39,16 @@ public sealed class CardReminderConfig
 
     internal static bool NormalizeShowComboPreview(bool? value)
         => value ?? DefaultShowComboPreview;
+
+    internal static bool NormalizeImportantOnly(bool? value) => value ?? DefaultImportantOnly;
+
+    internal static string NormalizeComboPreviewStyle(string? value)
+        => value?.Trim().ToLowerInvariant() switch
+        {
+            "outline" => "outline",
+            "details" => "details",
+            _ => DefaultComboPreviewStyle
+        };
 
     internal static string NormalizeTriggerScope(string? value)
     {

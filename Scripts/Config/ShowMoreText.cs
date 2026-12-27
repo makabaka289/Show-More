@@ -24,6 +24,22 @@ internal static class ShowMoreText
 
     public static ModSettingsText Setting(string key) => ModSettingsText.Dynamic(() => Get(key));
 
+    public static string SignedAmount(int amount)
+        => amount.ToString("+0;-0;0", LocManager.Instance?.CultureInfo ?? CultureInfo.InvariantCulture);
+
+    internal static string BenefitText(ComboBenefit value)
+    {
+        string key = value.Kind switch
+        {
+            ComboBenefitKind.Damage => "combo_gain_damage",
+            ComboBenefitKind.Block => "combo_gain_block",
+            ComboBenefitKind.Energy => "combo_gain_energy",
+            ComboBenefitKind.Discount => "combo_gain_discount",
+            _ => throw new ArgumentOutOfRangeException(nameof(value))
+        };
+        return string.Format(LocManager.Instance?.CultureInfo ?? CultureInfo.InvariantCulture, Get(key), value.Amount);
+    }
+
     public static string Seconds(double value)
     {
         LocManager? manager = LocManager.Instance;

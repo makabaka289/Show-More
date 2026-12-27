@@ -23,6 +23,9 @@ public sealed partial class TeammateCardSlot : Control
     private const float DebuffBadgeColumnWidth = 23f;
     private const float BadgeOverhang = 6f;
     private static readonly Color UnplayableDebuffTint = new(0.48f, 0.48f, 0.52f, 1.0f);
+    private static readonly Color QuietPlayableTint = new(0.4f, 0.4f, 0.4f);
+    private static readonly Color BackgroundFaceTint = new(0.72f, 0.72f, 0.72f);
+    private static readonly Color BackgroundFrameTint = new(1f, 1f, 1f, 0.25f);
 
     private Control _visualRoot = null!;
     private Panel _highlightFrame = null!;
@@ -38,6 +41,8 @@ public sealed partial class TeammateCardSlot : Control
     private bool _isReparenting;
     private bool _isInteractable = true;
     private bool _isPlayable;
+    private bool _fullParty;
+    private (bool Preview, bool Background) _contrast;
     private bool _vanillaHighlightShown;
     private bool _hasVisualStateCache;
     private bool _cachedHasDebuff;
@@ -128,6 +133,15 @@ public sealed partial class TeammateCardSlot : Control
 
         if (_cardNode != null && GodotObject.IsInstanceValid(_cardNode))
         {
+            // Do not carry tray-specific colors into the native card pool.
+            if (_fullParty)
+            {
+                _cardNode.Modulate = Colors.White;
+                if (_cardNode.CardHighlight is { } glow && GodotObject.IsInstanceValid(glow))
+                {
+                    glow.Modulate = NCardHighlight.playableColor;
+                }
+            }
             _cardNode.QueueFreeSafely();
         }
         _cardNode = null;
@@ -159,6 +173,7 @@ public sealed partial class TeammateCardSlot : Control
         if (_isHovered)
         {
             _isHovered = false;
+            RefreshPreviewContrast();
             SetNotifyTransform(false);
             RunEventHub.ViewportResized -= OnHoverLayoutChanged;
             HoverStateChanged?.Invoke(false);
@@ -399,8 +414,9 @@ public sealed partial class TeammateCardSlot : Control
 
     private void ApplyCardHighlightAndState(CardModel card)
     {
-        _debuffAnalysis = CardDebuffInspector.AnalyzeCard(card, _combatContext);
+        _debuffAnalysis = CardDebuffInspector.AnalyzeHandCard(card, _combatContext);
         _isPlayable = EvaluatePlayableByOwner(card);
+        bool fullParty = card.CombatState?.Players.Count >= 4;
 
         bool hasEnemyDebuff = _debuffAnalysis.HasEnemyDebuff && _debuffAnalysis.PrimaryHighlightColor.HasValue;
         bool hasAnyDebuff = _debuffAnalysis.HasAnyDebuff;
@@ -427,6 +443,7 @@ public sealed partial class TeammateCardSlot : Control
         }
 
         if (_hasVisualStateCache
+            && _fullParty == fullParty
             && _cachedHasDebuff == hasEnemyDebuff
             && _cachedIsPlayable == _isPlayable
             && Nullable.Equals(_cachedPrimaryColor, primaryColor)
@@ -437,41 +454,40 @@ public sealed partial class TeammateCardSlot : Control
         }
 
         _hasVisualStateCache = true;
+        _fullParty = fullParty;
         _cachedHasDebuff = hasEnemyDebuff;
         _cachedIsPlayable = _isPlayable;
         _cachedPrimaryColor = primaryColor;
         _cachedDebuffSignature = debuffSignature;
         _cachedVanillaGlowState = vanillaGlowState;
 
+        RefreshPreviewContrast(force: true);
         ClearDebuffBadges();
+        _pulseTween?.Kill();
+        _pulseTween = null;
 
         if (hasEnemyDebuff && primaryColor is Color debuffColor)
         {
             // Debuff card: hide vanilla cyan highlight so our debuff color border is unmistakable
             HideVanillaHighlight(instant: true);
 
-            if (_isPlayable)
+            // In a full party, independently pulsing frames compete with the gold/blue play order.
+            Color mutedBorder = new(debuffColor.R * 0.82f, debuffColor.G * 0.82f, debuffColor.B * 0.82f, 0.85f);
+            var style = new StyleBoxFlat
             {
-                // Playable debuff card: keep original bright face + pulsing colored outer frame
-                if (_cardNode != null && GodotObject.IsInstanceValid(_cardNode))
-                {
-                    _cardNode.Modulate = Colors.White;
-                }
+                DrawCenter = false,
+                BorderColor = _isPlayable ? debuffColor : mutedBorder,
+                ShadowColor = new Color(debuffColor, _fullParty ? 0.18f : _isPlayable ? 0.55f : 0.25f),
+                ShadowSize = _fullParty ? 2 : _isPlayable ? 8 : 4
+            };
+            style.SetBorderWidthAll(_fullParty ? 2 : 3);
+            style.SetCornerRadiusAll(8);
+            _highlightFrame.AddThemeStyleboxOverride("panel", style);
+            _highlightFrame.Visible = true;
+            _highlightFrame.Modulate = Colors.White;
 
-                var style = new StyleBoxFlat
-                {
-                    DrawCenter = false,
-                    BorderColor = debuffColor,
-                    ShadowColor = new Color(debuffColor.R, debuffColor.G, debuffColor.B, 0.55f),
-                    ShadowSize = 8
-                };
-                style.SetBorderWidthAll(3);
-                style.SetCornerRadiusAll(8);
-                _highlightFrame.AddThemeStyleboxOverride("panel", style);
-                _highlightFrame.Visible = true;
-                _highlightFrame.Modulate = Colors.White;
-
-                _pulseTween?.Kill();
+            if (_isPlayable && !_fullParty)
+            {
                 _pulseTween = CreateTween().SetLoops();
                 _pulseTween.TweenProperty(_highlightFrame, "modulate:a", 0.62f, 0.85)
                     .SetTrans(Tween.TransitionType.Sine)
@@ -479,45 +495,13 @@ public sealed partial class TeammateCardSlot : Control
                 _pulseTween.TweenProperty(_highlightFrame, "modulate:a", 1.0f, 0.85)
                     .SetTrans(Tween.TransitionType.Sine)
                     .SetEase(Tween.EaseType.InOut);
-
-                PopulateDebuffBadges(dimmed: false);
             }
-            else
-            {
-                // Unplayable debuff card: darkened card face + static colored border matching debuff color
-                if (_cardNode != null && GodotObject.IsInstanceValid(_cardNode))
-                {
-                    _cardNode.Modulate = UnplayableDebuffTint;
-                }
-
-                Color mutedBorder = new(debuffColor.R * 0.82f, debuffColor.G * 0.82f, debuffColor.B * 0.82f, 0.85f);
-                var style = new StyleBoxFlat
-                {
-                    DrawCenter = false,
-                    BorderColor = mutedBorder,
-                    ShadowColor = new Color(debuffColor.R, debuffColor.G, debuffColor.B, 0.25f),
-                    ShadowSize = 4
-                };
-                style.SetBorderWidthAll(3);
-                style.SetCornerRadiusAll(8);
-                _highlightFrame.AddThemeStyleboxOverride("panel", style);
-                _highlightFrame.Visible = true;
-                _highlightFrame.Modulate = Colors.White;
-
-                _pulseTween?.Kill();
-                _pulseTween = null;
-
-                PopulateDebuffBadges(dimmed: true);
-            }
-
+            PopulateDebuffBadges(dimmed: !_isPlayable);
             return;
         }
 
-        // Non-enemy-debuff card: restore normal tint, hide custom debuff frame, use vanilla NCardHighlight,
-        // and still display any enemy-applied card affliction icon badges vertically.
+        // Keep badges for afflictions and effects without an active synergy (e.g. Weak).
         _highlightFrame.Visible = false;
-        _pulseTween?.Kill();
-        _pulseTween = null;
 
         if (hasAnyDebuff)
         {
@@ -530,14 +514,14 @@ public sealed partial class TeammateCardSlot : Control
 
         if (_cardNode != null && GodotObject.IsInstanceValid(_cardNode))
         {
-            _cardNode.Modulate = Colors.White;
-
             if (vanillaGlowState > 0)
             {
+                // Native show/hide animates alpha. Tone down only the ordinary cyan glow.
                 Color vanillaColor = vanillaGlowState switch
                 {
                     3 => NCardHighlight.red,
                     2 => NCardHighlight.gold,
+                    _ when _fullParty => NCardHighlight.playableColor * QuietPlayableTint,
                     _ => NCardHighlight.playableColor
                 };
 
@@ -555,6 +539,29 @@ public sealed partial class TeammateCardSlot : Control
             {
                 HideVanillaHighlight(instant: false);
             }
+        }
+    }
+
+    // The active matches can change without the hand changing. Leave the badge column,
+    // gold/blue rim and entrance/exit opacity alone when adjusting the face and idle frame.
+    internal void RefreshPreviewContrast(bool force = false)
+    {
+        if (!_hasVisualStateCache || _isExiting || _isReparenting)
+        {
+            return;
+        }
+        bool preview = _fullParty && HandComboPreview.ActiveRoles != null;
+        bool background = preview && !_isHovered && _comboHighlight.Role == ComboRole.None;
+        if (!force && _contrast == (preview, background))
+        {
+            return;
+        }
+        _contrast = (preview, background);
+        _highlightFrame.SelfModulate = preview ? BackgroundFrameTint : Colors.White;
+        if (_cardNode != null && GodotObject.IsInstanceValid(_cardNode))
+        {
+            _cardNode.Modulate = _cachedHasDebuff && !_isPlayable ? UnplayableDebuffTint
+                : background ? BackgroundFaceTint : Colors.White;
         }
     }
 
@@ -701,7 +708,7 @@ public sealed partial class TeammateCardSlot : Control
 
     private bool CanShowHover()
         => !_isExiting && _isInteractable && IsVisibleInTree()
-            && !NHoverTipSet.shouldBlockHoverTips
+            && !ManualMarkOverlay.IsPicking && !NHoverTipSet.shouldBlockHoverTips
             && NRun.Instance?.GlobalUi?.TargetManager?.IsInSelection != true
             && !MultiplayerHudGuard.IsHudObscuredOrHidden();
 
@@ -764,6 +771,7 @@ public sealed partial class TeammateCardSlot : Control
     private void BeginHover()
     {
         _isHovered = true;
+        RefreshPreviewContrast();
         HoverStateChanged?.Invoke(true);
         SetNotifyTransform(true);
         RunEventHub.ViewportResized += OnHoverLayoutChanged;

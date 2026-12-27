@@ -73,9 +73,45 @@ internal readonly record struct ComboCardFacts(
 
 internal readonly record struct ComboInputs(int Poison, int Doom, int EnergyGift, bool GrantsAllyBlock, bool Exhausts);
 
+internal enum ComboBenefitKind { Damage, Block, Energy, Discount }
+internal readonly record struct ComboBenefit(ComboBenefitKind Kind, int Amount, bool EnablesKill = false,
+    bool PreventsDeath = false);
+internal readonly record struct ComboTarget<T>(T Enemy, ComboBenefit? Benefit);
+
+// A missing preview is unknown, distinct from a known zero on a dynamic attack.
+internal readonly record struct EffectTarget(
+    int Artifact = 0, bool Covered = false, bool CoveredByOther = false, bool SetupLethal = false,
+    int? Damage = null, int? BoostedDamage = null, bool? Penetrates = null, bool FollowUpLethal = false,
+    int? HitCount = null, int Block = 0, long? RemainingAfterSetup = null, bool Attacking = false);
+
 /// <summary>Evaluates cooperative reminder decisions from facts supplied by the game-facing rules.</summary>
 internal static class ReminderRuleLogic
 {
+    // Measured zero and an unknown benefit are different. Only the former rules a target out.
+    internal static ComboBenefit DamageBenefit(int hit, int hits, int boosted, int boostedHits, long remaining)
+    {
+        long capacity = Math.Max(0, remaining);
+        long before = Math.Min(capacity, (long)hit * hits);
+        long after = Math.Min(capacity, (long)boosted * boostedHits);
+        return new(ComboBenefitKind.Damage, (int)Math.Clamp(after - before, 0, int.MaxValue),
+            after == capacity && before < capacity);
+    }
+
+    internal const int BlockLimit = 999_999_999;
+
+    internal static ComboBenefit BlockBenefit(int current, int gift, int before, int after)
+    {
+        int space = Math.Max(0, BlockLimit - current);
+        long difference = Math.Min(space, (long)gift + after) - Math.Min(space, before);
+        return new(ComboBenefitKind.Block, (int)Math.Max(0, difference));
+    }
+
+    // Rank enemies within a single suggestion, without changing the order of the suggestion rows.
+    internal static ComboTarget<T>[] RankTargets<T>(IEnumerable<ComboTarget<T>> targets)
+        => targets.Where(t => t.Benefit is not { Amount: <= 0 })
+            .OrderByDescending(t => t.Benefit?.EnablesKill == true)
+            .ThenByDescending(t => t.Benefit?.Amount ?? 0).ToArray();
+
     internal static bool AllowsTrigger(ReminderTriggerScope scope, bool isAttack, bool isSkill)
         => scope switch
         {
@@ -94,6 +130,10 @@ internal static class ReminderRuleLogic
             CombatCondition.AnyPlayerHasTracking => context.AnyPlayerHasTracking,
             _ => true
         };
+
+    internal static bool IsActiveSynergy(string powerId, CombatSynergyContext context)
+        => SynergyCatalog.TryGetRule(powerId, out SynergyRuleSpec spec)
+            && MatchesCombatCondition(spec.CombatCondition, context);
 
     internal static bool MatchesPlayedCard(SynergyRuleSpec spec, PlayedCardFacts? played)
     {
@@ -148,8 +188,8 @@ internal static class ReminderRuleLogic
         DebuffCategory category, IEnumerable<TEnemy> enemies, Func<TEnemy, bool> hasPower)
         => category is not (DebuffCategory.Vulnerable or DebuffCategory.Weak) || !enemies.All(hasPower);
 
-    internal static bool HasEffectiveXCost(bool costsX, bool upgraded, int energy)
-        => !costsX || upgraded || energy > 0;
+    internal static bool HasEffectiveXCost(bool costsX, bool upgraded, int energy, int? resolvedHits = null)
+        => !costsX || (resolvedHits is int hits ? hits > 0 : upgraded || energy > 0);
 
     // These cards explain Vulnerable in a tooltip, but need stacks from another source.
     internal static bool CanSupplyEnemyPower(string entry, string powerId)
@@ -167,6 +207,90 @@ internal static class ReminderRuleLogic
     internal static bool CanApplyEnemyEffect(string entry, bool hasReceptiveEnemy)
         => hasReceptiveEnemy || entry == "EXPOSE"; // Strips Artifact before applying Vulnerable.
 
+    internal static bool AppliesWeakBeforeVulnerable(string entry)
+        => entry is "SHOCKWAVE" or "UPPERCUT" or "COMET" or "FALLING_STAR";
+
+    internal static bool CanApplyVulnerable(string entry, int artifact)
+        => CanApplyEnemyEffect(entry, artifact <= 0)
+            || (artifact == 1 && AppliesWeakBeforeVulnerable(entry));
+
+    // The current hit already includes any powers on the target. Apply new ones before rounding.
+    internal static decimal DualDebuffFactor(int artifact, bool weak, bool vulnerable,
+        decimal trackingFactor, decimal vulnerableFactor)
+        => (artifact < 1 && !weak ? trackingFactor : 1m)
+            * (artifact < 2 && !vulnerable ? vulnerableFactor : 1m);
+
+    internal static long RemainingAfterAttack(int hp, int block, int damage, int hits)
+        => Math.Max(0, (long)hp + block - (long)damage * hits);
+
+    internal static bool HasUsefulTarget<T>(IReadOnlyList<T> enemies, bool area, bool randomFollowUp, Func<T, bool> useful)
+        => randomFollowUp && enemies.Count > 1 ? area && enemies.All(useful) : enemies.Any(useful);
+
+    private static bool CanApplyOnHit(EffectTarget target, bool needsHpDamage)
+    {
+        if (target.FollowUpLethal || target.Damage <= 0) return false;
+        int hits = target.HitCount ?? 1;
+        if (needsHpDamage && target.Penetrates == false)
+        {
+            // At least one hit was blocked. Only later hits that break through can apply poison.
+            if (target.Damage is not > 0 || target.Block <= 0) return false;
+            hits -= target.Block / target.Damage.Value;
+        }
+        return hits > target.Artifact;
+    }
+
+    // All conditions must hold on one enemy. Different enemies can't jointly make a useful target.
+    internal static bool BenefitsTarget(string source, string followUp, string powerId, EffectTarget target)
+    {
+        if (target.HitCount <= 0) return false;
+        if (powerId == SynergyCatalog.WeakPowerId && source == "GO_FOR_THE_EYES" && !target.Attacking)
+            return false;
+        if (powerId is SynergyCatalog.ConcoctPowerId or SynergyCatalog.UnderworldPowerId)
+            return CanApplyOnHit(target, powerId == SynergyCatalog.ConcoctPowerId);
+
+        if (!SynergyCatalog.TryGetRule(powerId, out var spec) || spec.Kind != EffectKind.EnemyDebuff)
+            return true; // Flat bonuses can turn a zero into a positive hit.
+        if (target.SetupLethal) return false;
+        if (powerId == SynergyCatalog.VulnerablePowerId)
+        {
+            if (!CanApplyVulnerable(source, target.Artifact)) return false;
+            if (SynergyCatalog.TryGetPayoff(followUp, out var payoff)
+                && payoff.Resource == ComboResource.VulnerableStacks) return true;
+        }
+        else if (target.Artifact > 0) return false;
+
+        if (spec.Redundancy == RedundancyPolicy.SkipIfAllEnemiesHavePower && target.Covered
+            || spec.Redundancy == RedundancyPolicy.SkipIfAllEnemiesHaveOtherPlayerPower && target.CoveredByOther)
+            return false;
+        if (target.Damage is int damage && (long)damage * (target.HitCount ?? 1) >= target.RemainingAfterSetup)
+            return false;
+        // An extra hit or replay can carry benefits beyond a damage multiplier.
+        if (powerId == SynergyCatalog.TagTeamPowerId) return followUp != "BODY_SLAM" || target.Damage != 0;
+        if (powerId == SynergyCatalog.VulnerablePowerId && followUp == "DISMANTLE") return target.Damage != 0;
+        return target.Damage is not int hit || (target.BoostedDamage is int boosted ? boosted > hit : hit > 0);
+    }
+
+    // Prefer an outcome that changes this turn to a larger number that does not.
+    // The energy gap is the amount unlocked, not the nominal size of an oversized gift.
+    internal static (int Tier, int Amount) Rank(ComboBenefit? gain, int energyGap = 0)
+        => gain switch
+        {
+            { EnablesKill: true } kill => (3, kill.Amount),
+            { PreventsDeath: true } save => (2, save.Amount),
+            { Kind: ComboBenefitKind.Energy or ComboBenefitKind.Discount } => (1, energyGap),
+            _ => (0, gain?.Amount ?? 0)
+        };
+
+    internal static bool PreventsLethal(int hp, int currentBlock, int normalGain, int extra, long incoming)
+    {
+        long normal = (long)hp + currentBlock + normalGain;
+        return hp > 0 && extra > 0 && incoming >= normal && incoming < normal + extra;
+    }
+
+    internal const int ImportantGain = 3;
+    internal static bool IsImportant(ComboBenefit? gain) => gain is
+        { EnablesKill: true } or { PreventsDeath: true } or { Amount: >= ImportantGain };
+
     internal static int ComboPriority(string reason) => reason switch
     {
         "combo_energy" or "combo_exhaust_discount" => 0,
@@ -178,9 +302,12 @@ internal static class ReminderRuleLogic
     // A split border should have an example of each order, even when three teammates
     // hold the same high-priority setup. Keep the best result first.
     internal static IReadOnlyList<T> PickPreviewRows<T>(IEnumerable<T> ranked, Func<T, bool> focusFirst,
-        Func<T, string> reason) where T : class
+        Func<T, string> reason, Func<T, (int Tier, int Amount)>? rank = null, Func<T, ulong>? peer = null,
+        Func<T, string>? partnerCard = null)
+        where T : class
     {
-        var rows = ranked.ToList();
+        rank ??= static _ => default;
+        var rows = ranked.OrderByDescending(rank).ToList();
         if (rows.Count <= 3)
         {
             return rows;
@@ -196,12 +323,22 @@ internal static class ReminderRuleLogic
         }
         while (picked.Count < 3)
         {
-            int next = rows.FindIndex(row => picked.All(p => reason(p) != reason(row)));
-            next = Math.Max(0, next);
-            picked.Add(rows[next]);
-            rows.RemoveAt(next);
+            // A different setup is useful before another copy of the same effect.
+            // Equivalent alternatives should not all point to the first teammate.
+            // Two teammates offering the same gain from the same card are alternatives
+            // for a single decision. Prefer a new choice, but fill spare slots with copies.
+            var next = rows.OrderBy(row => partnerCard != null && picked.Any(p =>
+                    rank(p) == rank(row) && reason(p) == reason(row) && partnerCard(p) == partnerCard(row)))
+                .ThenByDescending(row => rank(row).Tier)
+                .ThenBy(row => picked.Any(p => reason(p) == reason(row)))
+                .ThenByDescending(row => rank(row).Amount)
+                .ThenBy(row => partnerCard != null && picked.Any(p => partnerCard(p) == partnerCard(row)))
+                .ThenBy(row => peer == null ? 0 : picked.Count(p => peer(p) == peer(row)))
+                .First();
+            picked.Add(next);
+            rows.Remove(next);
         }
-        return picked;
+        return picked.OrderByDescending(rank).ToArray();
     }
 
     // Follow the direction of the effect. A power mentioned by a card is not necessarily applied.
@@ -246,7 +383,7 @@ internal static class ReminderRuleLogic
                 && !second.Play.CostsX && second.EnergyGap == 1 ? payoff.Reason : null;
         }
 
-        bool sameTarget = !first.RandomTarget || singleEnemy;
+        bool sameTarget = (!first.RandomTarget && !second.RandomTarget) || singleEnemy;
         bool applies = payoff.Resource switch
         {
             ComboResource.AttackHit => first.Play.IsAttack && first.Play.TargetsEnemy && sameTarget,

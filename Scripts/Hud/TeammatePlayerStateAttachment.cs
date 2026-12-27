@@ -23,6 +23,8 @@ public sealed partial class TeammatePlayerStateAttachment : Node
     private float _effectiveCardScale;
 
     internal Player? Player { get; private set; }
+    internal TeammateResourceBar? ResourceBar => _resourceBar;
+    internal TeammateCardTray? CardTray => _cardTray;
     internal VanillaPlayerStateAdapter? Vanilla { get; private set; }
     public float HeaderHeight => Vanilla?.HeaderHeight ?? 64f;
 

@@ -44,6 +44,15 @@ public static class Entry
                 DuplicatePolicy = NodeAttachmentDuplicatePolicy.ReuseExistingByName
             });
 
+        attachments.RegisterReadyChild<NGlobalUi, ManualMarkOverlay>(
+            "manual_marks",
+            static _ => new ManualMarkOverlay(),
+            new NodeAttachmentOptions
+            {
+                Name = "CardReminderManualMarks",
+                DuplicatePolicy = NodeAttachmentDuplicatePolicy.ReuseExistingByName
+            });
+
         attachments.RegisterReadyChild<NHandCardHolder, ComboCardHighlight>(
             "hand_combo_highlight",
             static _ => new ComboCardHighlight(),
@@ -67,6 +76,7 @@ public static class Entry
 
         var patcher = RitsuLibFramework.CreatePatcher(ModId, "core-patches");
         patcher.RegisterPatch<CardPlayPatch>();
+        patcher.RegisterPatch<ItemUseStartedPatch>();
         patcher.RegisterPatch<PlayerStateHitboxPatch>();
         patcher.RegisterPatch<SuppressVanillaPotionObtainedAnimPatch>();
         patcher.RegisterPatch<PlayerSyncPatch>();

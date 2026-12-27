@@ -77,6 +77,8 @@ public sealed partial class ComboCardHighlight : Control
             }
         }
         SetRole(role);
+        // Unmatched cards keep Role.None both while a preview is active and after it clears.
+        Slot?.RefreshPreviewContrast();
     }
 
     private void SetRole(ComboRole role)

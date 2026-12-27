@@ -1,5 +1,6 @@
 using Godot;
 using MegaCrit.Sts2.Core.Combat;
+using MegaCrit.Sts2.Core.Entities.Creatures;
 using MegaCrit.Sts2.Core.Entities.Multiplayer;
 using MegaCrit.Sts2.Core.Entities.Players;
 using MegaCrit.Sts2.Core.Localization;
@@ -29,6 +30,10 @@ internal enum CombatLifecycleChange
 public sealed partial class RunEventHub : Node
 {
     internal static event Action<CombatState>? CombatStateChanged;
+    internal static ICombatState? CurrentCombat { get; private set; }
+    internal static event Action<AbstractModel>? ItemUseStarted;
+    internal static event Action<AbstractModel, Creature?>? ItemUsed;
+    internal static event Action? WindowFocusLost;
     internal static event Action<CombatLifecycleChange>? CombatLifecycleChanged;
     internal static event Action? TurnScopeChanged;
     internal static event Action<Player>? PlayerTurnReadinessChanged;
@@ -41,7 +46,21 @@ public sealed partial class RunEventHub : Node
     internal static event Action? LocaleChanged;
     internal static event Action<CardModel?>? LocalCardHovered;
     internal static event Action? TargetingBegan;
+    internal static event Action<ulong, byte[]>? ComboPingReceived;
+    internal static event Action<ulong, byte[]>? ManualMarkReceived;
+    internal static event Action? ComboPeersChanged;
 
+    internal static bool CanPing(ulong peerId) => _activePings?.CanPing(peerId) == true;
+    internal static MarkConnection MarkConnectionFor(ulong peerId, long cooldownMs, out long recheckMs)
+    {
+        recheckMs = 0;
+        return _activePings?.Connection(peerId, cooldownMs, out recheckMs) ?? MarkConnection.Unavailable;
+    }
+    internal static bool TrySendPing(ulong peerId, byte[] payload) => _activePings?.TrySend(peerId, payload) == true;
+    internal static bool TrySendMark(ulong peerId, byte[] payload) => _activePings?.TrySend(peerId, payload, manual: true) == true;
+
+    private static ComboPingTransport? _activePings;
+    private ComboPingTransport? _ownedPings;
     private readonly List<(GodotObject Source, StringName Signal, Callable Callback)> _hudSignals = [];
     private readonly List<IDisposable> _lifecycleSubscriptions = [];
     private CombatManager? _combatManager;
@@ -70,6 +89,20 @@ public sealed partial class RunEventHub : Node
         _lifecycleSubscriptions.Add(RitsuLibFramework.SubscribeLifecycle<CombatStartingEvent>(static _ => NotifyTurnScopeChanged()));
         _lifecycleSubscriptions.Add(RitsuLibFramework.SubscribeLifecycle<CombatEndedEvent>(static _ => NotifyTurnScopeChanged()));
         _lifecycleSubscriptions.Add(RitsuLibFramework.SubscribeLifecycle<RunEndedEvent>(static _ => NotifyTurnScopeChanged()));
+        _lifecycleSubscriptions.Add(RitsuLibFramework.SubscribeLifecycle<CardPlayedEvent>(static evt =>
+        {
+            if (ReferenceEquals(evt.CombatState, CurrentCombat) && evt.CardPlay.IsLastInSeries)
+            {
+                ItemUsed?.Invoke(evt.CardPlay.Card, evt.CardPlay.Target);
+            }
+        }));
+        _lifecycleSubscriptions.Add(RitsuLibFramework.SubscribeLifecycle<PotionUsedEvent>(static evt =>
+        {
+            if (evt.CombatState != null && ReferenceEquals(evt.CombatState, CurrentCombat))
+            {
+                ItemUsed?.Invoke(evt.Potion, evt.Target);
+            }
+        }));
         _lifecycleSubscriptions.Add(RitsuLibFramework.SubscribeLifecycle<SideTurnStartedEvent>(static evt =>
         {
             if (evt.Side == CombatSide.Player)
@@ -82,12 +115,24 @@ public sealed partial class RunEventHub : Node
         _runManager.RoomEntered += OnRoomEntered;
         PlayerSyncPatch.PlayerSynced += OnPlayerSynced;
         _lobby = _runManager.RunLobby;
+        // During a scene swap the previous hub may not have exited yet.
+        _activePings?.Dispose();
+        _activePings = null;
         if (_lobby != null)
         {
             _lobby.RemotePlayerDisconnected += OnRemotePlayerDisconnected;
             _lobby.PlayerRejoined += OnPlayerRejoined;
             _hoverTracker = _runManager.HoveredModelTracker;
             _hoverTracker.HoverChanged += OnHoverChanged;
+            if (!_runManager.IsSingleplayerOrFakeMultiplayer)
+            {
+                _ownedPings = new ComboPingTransport(_lobby,
+                    static (sender, payload) => ComboPingReceived?.Invoke(sender, payload),
+                    static (sender, payload) => ManualMarkReceived?.Invoke(sender, payload),
+                    static () => ComboPeersChanged?.Invoke());
+                _activePings = _ownedPings;
+                _ownedPings.RefreshParticipants();
+            }
         }
 
         _screenContext = ActiveScreenContext.Instance;
@@ -108,11 +153,20 @@ public sealed partial class RunEventHub : Node
         ConnectHudSignal(ui.MultiplayerPlayerContainer, CanvasItem.SignalName.ItemRectChanged, visibilityChanged);
         ConnectHudSignal(GetViewport(), Viewport.SignalName.SizeChanged,
             Callable.From(static () => ViewportResized?.Invoke()));
+        ConnectHudSignal(GetWindow(), Window.SignalName.FocusExited,
+            Callable.From(static () => WindowFocusLost?.Invoke()));
         OnScreenChanged();
     }
 
     public override void _ExitTree()
     {
+        if (ReferenceEquals(_activePings, _ownedPings))
+        {
+            _activePings = null;
+        }
+        _ownedPings?.Dispose();
+        _ownedPings = null;
+
         if (_combatManager != null)
         {
             _combatManager.StateTracker.CombatStateChanged -= OnCombatStateChanged;
@@ -168,6 +222,7 @@ public sealed partial class RunEventHub : Node
         }
         _lifecycleSubscriptions.Clear();
 
+        CurrentCombat = null;
         NotifyTurnScopeChanged();
         base._ExitTree();
     }
@@ -180,13 +235,46 @@ public sealed partial class RunEventHub : Node
         }
     }
 
-    private static void OnCombatStateChanged(CombatState state) => CombatStateChanged?.Invoke(state);
+    internal static void NotifyItemUseStarted(AbstractModel item)
+    {
+        if (CurrentCombat == null || ItemUseStarted == null) return;
+        try
+        {
+            ItemUseStarted.Invoke(item);
+        }
+        catch (Exception ex)
+        {
+            // A visual hint must never prevent the original action from running.
+            Entry.Logger.Warn($"[RunEventHub] Could not track the start of item use: {ex.Message}");
+        }
+    }
 
-    private static void OnCombatSetUp(CombatState _) => CombatLifecycleChanged?.Invoke(CombatLifecycleChange.SetUp);
+    private static void OnCombatStateChanged(CombatState state)
+    {
+        CurrentCombat = state;
+        CombatStateChanged?.Invoke(state);
+    }
 
-    private static void OnCombatEnded(CombatRoom _) => CombatLifecycleChanged?.Invoke(CombatLifecycleChange.Ended);
+    private static void OnCombatSetUp(CombatState state)
+    {
+        CurrentCombat = state;
+        _activePings?.RefreshParticipants();
+        CombatLifecycleChanged?.Invoke(CombatLifecycleChange.SetUp);
+    }
 
-    private static void OnTurnStarted(CombatState _) => CombatLifecycleChanged?.Invoke(CombatLifecycleChange.TurnStarted);
+    private static void OnCombatEnded(CombatRoom _)
+    {
+        CurrentCombat = null;
+        CombatLifecycleChanged?.Invoke(CombatLifecycleChange.Ended);
+    }
+
+    private static void OnTurnStarted(CombatState state)
+    {
+        CurrentCombat = state;
+        // A reconnect can complete before the joining client's run UI has registered its channel.
+        _activePings?.RefreshParticipants();
+        CombatLifecycleChanged?.Invoke(CombatLifecycleChange.TurnStarted);
+    }
 
     private static void NotifyTurnScopeChanged() => TurnScopeChanged?.Invoke();
 
@@ -194,17 +282,26 @@ public sealed partial class RunEventHub : Node
 
     private static void OnPlayerUnendedTurn(Player player) => PlayerTurnReadinessChanged?.Invoke(player);
 
-    private static void OnRemotePlayerDisconnected(ulong playerId) => PlayerConnectivityChanged?.Invoke(playerId);
+    private static void OnRemotePlayerDisconnected(ulong playerId)
+    {
+        _activePings?.Forget(playerId);
+        PlayerConnectivityChanged?.Invoke(playerId);
+    }
 
     private static void OnPlayerRejoined(RunLobbyPlayer player)
     {
+        _activePings?.RefreshParticipants();
         PlayerRejoined?.Invoke(player.id);
         PlayerConnectivityChanged?.Invoke(player.id);
     }
 
     private static void OnPlayerSynced(Player player) => PlayerSynced?.Invoke(player);
 
-    private static void OnRoomEntered() => RoomEntered?.Invoke();
+    private static void OnRoomEntered()
+    {
+        _activePings?.RefreshParticipants();
+        RoomEntered?.Invoke();
+    }
 
     private static void OnLocaleChanged() => LocaleChanged?.Invoke();
 

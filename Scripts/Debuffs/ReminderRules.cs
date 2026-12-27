@@ -1,5 +1,4 @@
 using MegaCrit.Sts2.Core.Entities.Cards;
-using MegaCrit.Sts2.Core.Entities.Creatures;
 using MegaCrit.Sts2.Core.Entities.Players;
 using MegaCrit.Sts2.Core.Models;
 
@@ -8,8 +7,11 @@ namespace CardReminder.Scripts;
 internal sealed record ReminderEvaluationContext(
     Player LocalPlayer,
     PlayedCardFacts? PlayedCard,
-    IReadOnlyList<Creature> Enemies,
+    CardModel? FollowUp,
+    CombatPreview Preview,
     CombatSynergyContext CombatContext);
+
+internal delegate bool DebuffFilter(CardModel source, DebuffInfo effect);
 
 internal interface IReminderRule
 {
@@ -17,9 +19,11 @@ internal interface IReminderRule
 
     bool AllowsCard(PlayerCombatState playerState, CardModel card, bool onlyPlayable) => true;
 
-    Predicate<DebuffInfo>? CreateDebuffFilter(ReminderEvaluationContext context) => null;
+    DebuffFilter? CreateDebuffFilter(ReminderEvaluationContext context) => null;
 
-    string? SuggestPair(ComboCandidate first, ComboCandidate second, ComboTargets targets) => null;
+    bool AllowsImportantNotice(HandCombo combo) => true;
+
+    ComboMatch? SuggestPair(ComboCandidate first, ComboCandidate second, CombatPreview preview) => null;
 }
 
 internal sealed class TriggerScopeRule : IReminderRule
@@ -39,7 +43,8 @@ internal sealed class PlayabilityRule : IReminderRule
             return true;
         }
 
-        if (!ReminderRuleLogic.HasEffectiveXCost(card.EnergyCost.CostsX, card.IsUpgraded, playerState.Energy))
+        if (!ReminderRuleLogic.HasEffectiveXCost(card.EnergyCost.CostsX, card.IsUpgraded, playerState.Energy,
+            CombatPreview.XHits(card)))
         {
             // Unupgraded X-cost cards apply 0 stacks at 0 energy.
             return false;
@@ -58,23 +63,20 @@ internal sealed class PlayabilityRule : IReminderRule
 
 internal sealed class SynergyRelevanceRule : IReminderRule
 {
-    public Predicate<DebuffInfo> CreateDebuffFilter(ReminderEvaluationContext context)
-        => effect => SynergyCatalog.TryGetRule(effect.PowerId, out SynergyRuleSpec spec)
+    public DebuffFilter CreateDebuffFilter(ReminderEvaluationContext context)
+        => (_, effect) => SynergyCatalog.TryGetRule(effect.PowerId, out SynergyRuleSpec spec)
             && ReminderRuleLogic.MatchesCombatCondition(spec.CombatCondition, context.CombatContext)
             && ReminderRuleLogic.MatchesPlayedCard(spec, context.PlayedCard);
 }
 
-internal sealed class SynergyRedundancyRule : IReminderRule
+internal sealed class CombatBenefitRule : IReminderRule
 {
-    public Predicate<DebuffInfo> CreateDebuffFilter(ReminderEvaluationContext context)
-        => effect => !SynergyCatalog.TryGetRule(effect.PowerId, out SynergyRuleSpec spec)
-            || effect.CanonicalPower is not { } power
-            || ReminderRuleLogic.AllowsRedundancy(
-                spec.Redundancy,
-                context.Enemies,
-                enemy => enemy.Powers.Any(applied => applied.Id == power.Id && applied.Amount > 0),
-                enemy => enemy.Powers.Any(applied =>
-                    applied.Id == power.Id
-                    && applied.Amount > 0
-                    && !ReferenceEquals(applied.Applier, context.LocalPlayer.Creature)));
+    public DebuffFilter CreateDebuffFilter(ReminderEvaluationContext context)
+        => (source, effect) => context.Preview.HasBenefit(source, context.FollowUp, context.LocalPlayer, effect);
+}
+
+internal sealed class ImportantNoticeRule : IReminderRule
+{
+    public bool AllowsImportantNotice(HandCombo combo)
+        => ReminderRuleLogic.IsImportant(combo.Benefit);
 }

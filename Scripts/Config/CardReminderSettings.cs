@@ -101,6 +101,43 @@ public static class CardReminderSettings
             }),
         static () => CardReminderConfig.DefaultShowComboPreview);
 
+    private static readonly IModSettingsValueBinding<string> ComboPreviewStyleBinding = ModSettingsBindings.WithDefault(
+        new ModSettingsValueBinding<CardReminderConfig, string>(
+            Entry.ModId, DataKey, SaveScope.Global,
+            static s => CardReminderConfig.NormalizeComboPreviewStyle(s.ComboPreviewStyle),
+            static (s, v) =>
+            {
+                s.ComboPreviewStyle = CardReminderConfig.NormalizeComboPreviewStyle(v);
+                NotifyChanged(SettingsArea.Hover);
+            }),
+        static () => CardReminderConfig.DefaultComboPreviewStyle);
+
+    // Keep onboarding history outside the settings page and its redraw notifications.
+    private static readonly IModSettingsValueBinding<bool> ManualMarkGuideSeenBinding = ModSettingsBindings.WithDefault(
+        new ModSettingsValueBinding<CardReminderConfig, bool>(
+            Entry.ModId, DataKey, SaveScope.Global,
+            static s => s.ManualMarkGuideSeen,
+            static (s, v) => s.ManualMarkGuideSeen = v),
+        static () => false);
+
+    private static readonly IModSettingsValueBinding<bool> ComboGuideSeenBinding = ModSettingsBindings.WithDefault(
+        new ModSettingsValueBinding<CardReminderConfig, bool>(
+            Entry.ModId, DataKey, SaveScope.Global,
+            static s => s.ComboGuideSeen,
+            static (s, v) => s.ComboGuideSeen = v),
+        static () => false);
+
+    private static readonly IModSettingsValueBinding<bool> ImportantOnlyBinding = ModSettingsBindings.WithDefault(
+        new ModSettingsValueBinding<CardReminderConfig, bool>(
+            Entry.ModId, DataKey, SaveScope.Global,
+            static s => CardReminderConfig.NormalizeImportantOnly(s.ImportantRemindersOnly),
+            static (s, v) =>
+            {
+                s.ImportantRemindersOnly = CardReminderConfig.NormalizeImportantOnly(v);
+                NotifyChanged(SettingsArea.Reminder);
+            }),
+        static () => CardReminderConfig.DefaultImportantOnly);
+
     private static readonly IModSettingsValueBinding<bool> InterceptFirstPlayBinding = ModSettingsBindings.WithDefault(
         new ModSettingsValueBinding<CardReminderConfig, bool>(
             Entry.ModId, DataKey, SaveScope.Global,
@@ -141,11 +178,32 @@ public static class CardReminderSettings
     public static bool HoverZoomEnabled => SafeRead(HoverZoomEnabledBinding, true);
     public static double HoverZoomDelaySeconds => SafeRead(HoverZoomDelayBinding, CardReminderConfig.DefaultHoverZoomDelaySeconds);
     public static bool ShowComboPreview => SafeRead(ShowComboPreviewBinding, CardReminderConfig.DefaultShowComboPreview);
+    internal static string ComboPreviewStyle => SafeRead(ComboPreviewStyleBinding, CardReminderConfig.DefaultComboPreviewStyle);
     public static ReminderTriggerScope TriggerScope => CardReminderConfig.ParseTriggerScope(SafeRead(ReminderTriggerScopeBinding, "all"));
     public static bool EnablePlayCardReminder => TriggerScope != ReminderTriggerScope.None;
     public static bool InterceptFirstPlayOnReminder => SafeRead(InterceptFirstPlayBinding, false);
     public static bool ReminderOnlyPlayableDebuffs => SafeRead(ReminderOnlyPlayableBinding, true);
     public static bool ReminderAttackCardsOnly => TriggerScope == ReminderTriggerScope.Attack;
+    internal static bool ManualMarkGuideSeen => SafeRead(ManualMarkGuideSeenBinding, false);
+    internal static bool ComboGuideSeen => SafeRead(ComboGuideSeenBinding, false);
+    internal static bool ImportantRemindersOnly => SafeRead(ImportantOnlyBinding, CardReminderConfig.DefaultImportantOnly);
+
+    internal static void MarkGuideSeen() => RememberGuide(ManualMarkGuideSeenBinding);
+    internal static void MarkComboGuideSeen() => RememberGuide(ComboGuideSeenBinding);
+
+    private static void RememberGuide(IModSettingsValueBinding<bool> binding)
+    {
+        try
+        {
+            if (binding.Read()) return;
+            binding.Write(true);
+            binding.Save();
+        }
+        catch (Exception ex)
+        {
+            Entry.Logger.Warn($"[ShowMore] Could not save the guide state: {ex.Message}");
+        }
+    }
 
     public static void Register()
     {
@@ -174,7 +232,14 @@ public static class CardReminderSettings
                 .AddSlider("hover_zoom_delay", ShowMoreText.Setting("hover_zoom_delay"), HoverZoomDelayBinding,
                     0, CardReminderConfig.MaxHoverZoomDelaySeconds, 0.1, ShowMoreText.Seconds)
                 .AddToggle("show_combo_preview", ShowMoreText.Setting("show_combo_preview"), ShowComboPreviewBinding,
-                    ShowMoreText.Setting("combo_preview_description")))
+                    ShowMoreText.Setting("combo_preview_description"))
+                .AddChoice("combo_preview_style", ShowMoreText.Setting("combo_preview_style"), ComboPreviewStyleBinding,
+                    [
+                        new("icons", ShowMoreText.Setting("combo_preview_icons")),
+                        new("outline", ShowMoreText.Setting("combo_preview_outline")),
+                        new("details", ShowMoreText.Setting("combo_preview_details"))
+                    ],
+                    presentation: ModSettingsChoicePresentation.Dropdown))
             .AddSection("reminder", section => section
                 .WithTitle(ShowMoreText.Setting("reminders"))
                 .AddChoice("trigger_scope", ShowMoreText.Setting("trigger_scope"), ReminderTriggerScopeBinding,
@@ -187,6 +252,8 @@ public static class CardReminderSettings
                     presentation: ModSettingsChoicePresentation.Dropdown)
                 .AddToggle("intercept_first_play", ShowMoreText.Setting("intercept_first_play"), InterceptFirstPlayBinding,
                     ShowMoreText.Setting("intercept_description"))
+                .AddToggle("important_only", ShowMoreText.Setting("important_only"), ImportantOnlyBinding,
+                    ShowMoreText.Setting("important_description"))
                 .AddToggle("only_playable_debuffs", ShowMoreText.Setting("only_playable_debuffs"), ReminderOnlyPlayableBinding)));
     }
 

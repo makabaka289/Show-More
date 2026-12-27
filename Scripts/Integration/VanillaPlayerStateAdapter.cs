@@ -53,6 +53,16 @@ internal sealed class VanillaPlayerStateAdapter : IDisposable
 
     internal float ToGlobalX(float localX) => _playerState.GlobalPosition.X + localX;
 
+    // The combat header reserves a non-interactive gap immediately before the coins.
+    // Drawing in that gap leaves all native measurements and hitboxes unchanged.
+    internal Vector2? MarkSignalCenter(Control bar)
+    {
+        if (!IsAttached || !_playerState.IsVisibleInTree() || !GodotObject.IsInstanceValid(bar)) return null;
+        float x = bar.Position.X - 20f;
+        if (x < 40f) return null;
+        return _playerState.GetGlobalTransform() * new Vector2(x, bar.Position.Y + Math.Max(14f, bar.Size.Y / 2f));
+    }
+
     internal float GetRowSeparation(float fallback)
         => _playerState.GetParent() is BoxContainer box ? box.GetThemeConstant("separation") : fallback;
 

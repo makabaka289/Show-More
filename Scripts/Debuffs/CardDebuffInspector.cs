@@ -100,6 +100,13 @@ internal static class CardDebuffInspector
     }
 
     public static CardDebuffAnalysis AnalyzeCard(CardModel? card, CombatSynergyContext? combatContext = null)
+        => Inspect(card, combatContext, forHand: false);
+
+    // Hand badges describe what a card can apply. Only active synergies get an outer frame.
+    internal static CardDebuffAnalysis AnalyzeHandCard(CardModel card, CombatSynergyContext combatContext)
+        => Inspect(card, combatContext, forHand: true);
+
+    private static CardDebuffAnalysis Inspect(CardModel? card, CombatSynergyContext? combatContext, bool forHand)
     {
         if (card == null)
         {
@@ -132,8 +139,7 @@ internal static class CardDebuffInspector
             {
                 foreach (string powerId in mappedPowerIds)
                 {
-                    if (SynergyCatalog.TryGetRule(powerId, out SynergyRuleSpec spec)
-                        && ReminderRuleLogic.MatchesCombatCondition(spec.CombatCondition, context))
+                    if (SynergyCatalog.TryGetRule(powerId, out SynergyRuleSpec spec))
                     {
                         AddSynergySpecEffect(found, spec, fallbackIcon: null, fallbackTitle: null);
                     }
@@ -160,7 +166,7 @@ internal static class CardDebuffInspector
             Entry.Logger.Warn($"[CardDebuffInspector] Synergy catalog lookup failed for {card.Id}: {ex.Message}");
         }
 
-        // 2. Auto-discover whitelisted enemy-targeting debuffs (Vulnerable, and Weak when Tracking is active on the team).
+        // 2. Discover every supported direct effect, even if a combat prerequisite is missing.
         if (TargetsEnemy(card.TargetType))
         {
             try
@@ -182,7 +188,7 @@ internal static class CardDebuffInspector
                     PowerModel? power = ResolvePowerById(hoverTip.Id);
                     if (power != null)
                     {
-                        TryAddAutoDiscoveredEnemyDebuff(found, card.Id.Entry, power, context, hoverTip.Icon, hoverTip.Title);
+                        TryAddAutoDiscoveredEnemyDebuff(found, card.Id.Entry, power, hoverTip.Icon, hoverTip.Title);
                     }
                 }
             }
@@ -213,7 +219,7 @@ internal static class CardDebuffInspector
 
                     if (isDebuff)
                     {
-                        TryAddAutoDiscoveredEnemyDebuff(found, card.Id.Entry, power, context, fallbackIcon: null, fallbackTitle: null);
+                        TryAddAutoDiscoveredEnemyDebuff(found, card.Id.Entry, power, fallbackIcon: null, fallbackTitle: null);
                     }
                 }
             }
@@ -228,22 +234,23 @@ internal static class CardDebuffInspector
             return CardDebuffAnalysis.None;
         }
 
-        List<DebuffInfo> ordered = found.Values
-            .OrderByDescending(static d => (int)d.Category)
-            .ThenBy(static d => d.PowerId, StringComparer.Ordinal)
-            .ToList();
-
+        var ordered = new List<DebuffInfo>(found.Count);
         Color? primaryHighlightColor = null;
-        foreach (DebuffInfo info in ordered)
+        foreach (DebuffInfo info in found.Values.OrderByDescending(static d => (int)d.Category)
+                     .ThenBy(static d => d.PowerId, StringComparer.Ordinal))
         {
-            if (!info.IsCardAffliction)
+            bool active = !info.IsCardAffliction && ReminderRuleLogic.IsActiveSynergy(info.PowerId, context);
+            if (active)
             {
-                primaryHighlightColor = info.HighlightColor;
-                break;
+                primaryHighlightColor ??= info.HighlightColor;
+            }
+            if (forHand || active || info.IsCardAffliction)
+            {
+                ordered.Add(info);
             }
         }
 
-        return new CardDebuffAnalysis(ordered, primaryHighlightColor);
+        return ordered.Count == 0 ? CardDebuffAnalysis.None : new CardDebuffAnalysis(ordered, primaryHighlightColor);
     }
 
     public static bool TargetsEnemy(TargetType targetType)
@@ -310,15 +317,13 @@ internal static class CardDebuffInspector
         Dictionary<string, DebuffInfo> found,
         string cardEntry,
         PowerModel power,
-        CombatSynergyContext context,
         Texture2D? fallbackIcon,
         string? fallbackTitle)
     {
         string powerId = power.Id.ToString();
         if (!SynergyCatalog.IsAutoDiscoveredEnemyPower(powerId)
             || !ReminderRuleLogic.CanSupplyEnemyPower(cardEntry, powerId)
-            || !SynergyCatalog.TryGetRule(powerId, out SynergyRuleSpec spec)
-            || !ReminderRuleLogic.MatchesCombatCondition(spec.CombatCondition, context))
+            || !SynergyCatalog.TryGetRule(powerId, out SynergyRuleSpec spec))
         {
             return;
         }

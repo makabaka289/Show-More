@@ -7,6 +7,51 @@ namespace CardReminder.UnitTests;
 public sealed class CardReminderConfigTests
 {
     [Fact]
+    public void LegacySettingsOfferTheColorGuideAndKeepTheAltGuideAndPlayScope()
+    {
+        var state = JsonSerializer.Deserialize<CardReminderConfig>(
+            """{"SchemaVersion":2,"ManualMarkGuideSeen":true,"ReminderTriggerScope":"skill"}""")!;
+        Assert.True(state.ManualMarkGuideSeen);
+        Assert.False(state.ComboGuideSeen);
+        Assert.True(CardReminderConfig.NormalizeImportantOnly(state.ImportantRemindersOnly));
+        Assert.True(CardReminderConfig.NormalizeImportantOnly(null));
+        state.ImportantRemindersOnly = false;
+        state.ComboGuideSeen = true;
+        var reloaded = JsonSerializer.Deserialize<CardReminderConfig>(JsonSerializer.Serialize(state))!;
+        Assert.True(reloaded.ComboGuideSeen);
+        Assert.False(CardReminderConfig.NormalizeImportantOnly(reloaded.ImportantRemindersOnly));
+        Assert.Equal("skill", CardReminderConfig.ResolveEffectiveTriggerScope(reloaded));
+        Assert.False(reloaded.PauseFirstPlayOnReminder);
+    }
+
+    [Theory]
+    [InlineData(1, "none")]
+    [InlineData(2, "skill")]
+    public void OldSettingsOfferManualGuideWithoutChangingReminderScope(int schema, string expectedScope)
+    {
+        var config = JsonSerializer.Deserialize<CardReminderConfig>(
+            $$"""{"SchemaVersion":{{schema}},"EnablePlayCardReminder":false,"ReminderTriggerScope":"skill"}""");
+
+        Assert.NotNull(config);
+        Assert.False(config.ManualMarkGuideSeen);
+        config.ManualMarkGuideSeen = true;
+        var reloaded = JsonSerializer.Deserialize<CardReminderConfig>(JsonSerializer.Serialize(config));
+        Assert.NotNull(reloaded);
+        Assert.True(reloaded.ManualMarkGuideSeen);
+        Assert.Equal(schema, reloaded.SchemaVersion);
+        Assert.Equal(expectedScope, CardReminderConfig.ResolveEffectiveTriggerScope(reloaded));
+    }
+
+    [Fact]
+    public void ManualGuideStartsUnseenAndStaysSeenDuringLegacyMigration()
+    {
+        Assert.False(new CardReminderConfig().ManualMarkGuideSeen);
+        var config = new CardReminderConfig { SchemaVersion = 1, ManualMarkGuideSeen = true };
+        CardReminderConfig.ApplyTriggerScope(config, "attack");
+        Assert.True(config.ManualMarkGuideSeen);
+    }
+
+    [Fact]
     public void LegacyInterceptSettingLeavesFirstPlayPauseOff()
     {
         CardReminderConfig? config = JsonSerializer.Deserialize<CardReminderConfig>(
@@ -42,6 +87,38 @@ public sealed class CardReminderConfigTests
 
         Assert.NotNull(reloaded);
         Assert.Equal(expected, CardReminderConfig.NormalizeShowComboPreview(reloaded.ShowComboPreview));
+    }
+
+    [Fact]
+    public void MissingStyleDefaultsToIconsWithoutEnablingAnOldDisabledPreview()
+    {
+        var config = JsonSerializer.Deserialize<CardReminderConfig>(
+            """{"SchemaVersion":2,"ShowComboPreview":false}""");
+
+        Assert.NotNull(config);
+        Assert.False(config.ShowComboPreview);
+        Assert.Equal("icons", config.ComboPreviewStyle);
+    }
+
+    [Theory]
+    [InlineData("icons", "icons")]
+    [InlineData(" OUTLINE ", "outline")]
+    [InlineData(" Details ", "details")]
+    [InlineData(null, "icons")]
+    [InlineData("", "icons")]
+    [InlineData("unknown", "icons")]
+    public void ComboPreviewStyleNormalizesAndRoundTrips(string? value, string expected)
+    {
+        var config = new CardReminderConfig
+        {
+            ShowComboPreview = false,
+            ComboPreviewStyle = CardReminderConfig.NormalizeComboPreviewStyle(value)
+        };
+        var reloaded = JsonSerializer.Deserialize<CardReminderConfig>(JsonSerializer.Serialize(config));
+
+        Assert.NotNull(reloaded);
+        Assert.Equal(expected, reloaded.ComboPreviewStyle);
+        Assert.False(reloaded.ShowComboPreview);
     }
 
     [Fact]

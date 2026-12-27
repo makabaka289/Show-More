@@ -11,11 +11,12 @@ internal sealed partial class ReminderRuleEngine(params IReminderRule[] rules)
         new TriggerScopeRule(),
         new PlayabilityRule(),
         new SynergyRelevanceRule(),
-        new SynergyRedundancyRule(),
+        new CombatBenefitRule(),
+        new ImportantNoticeRule(),
         new HandComboRule());
 
-    private Predicate<DebuffInfo>[] GetFilters(ReminderEvaluationContext context)
-        => rules.Select(rule => rule.CreateDebuffFilter(context)).OfType<Predicate<DebuffInfo>>().ToArray();
+    private DebuffFilter[] GetFilters(ReminderEvaluationContext context)
+        => rules.Select(rule => rule.CreateDebuffFilter(context)).OfType<DebuffFilter>().ToArray();
 
     private static bool CanCooperate(Player player)
         => player.Creature.IsAlive && !MultiplayerPlayerInfo.IsPlayerDisconnected(player)
@@ -24,6 +25,44 @@ internal sealed partial class ReminderRuleEngine(params IReminderRule[] rules)
 
     public bool AllowsTrigger(PlayedCardFacts? playedCard, ReminderTriggerScope triggerScope)
         => rules.All(rule => rule.AllowsTrigger(playedCard, triggerScope));
+
+    // A play is already accepted by the game. Price it against the actual chosen enemy
+    // without asking whether the committed card is still in hand or affordable a second time.
+    internal TeammateDebuffSummary? BestMissedPlay(ICombatState combat, Player owner, Creature? target,
+        CardModel played, PlayedCardFacts? facts, CombatSynergyContext context, bool onlyPlayable)
+    {
+        if (facts is not { } play || !play.IsAttack && !play.GrantsCardBlock) return null;
+        var enemies = combat.HittableEnemies.Where(e => e.IsAlive &&
+            (target is not { IsEnemy: true } || ReferenceEquals(target, e))).ToArray();
+        if (enemies.Length == 0) return null;
+        var preview = new CombatPreview(enemies);
+        var second = AnalyzeCandidate(played, context, preview, played: play);
+        HandCombo? best = null;
+        foreach (var teammate in combat.Players)
+        {
+            if (teammate == owner || !CanCooperate(teammate) || teammate.PlayerCombatState is not { } state)
+                continue;
+            foreach (var card in state.Hand.Cards)
+            {
+                if (!rules.All(rule => rule.AllowsCard(state, card, onlyPlayable))) continue;
+                var first = AnalyzeCandidate(card, context, preview);
+                if (EvaluatePair(first, second, teammate, preview) is not { } suggestion
+                    || !rules.All(rule => rule.AllowsImportantNotice(suggestion))) continue;
+                if (best == null || suggestion.Rank.CompareTo(best.Rank) > 0) best = suggestion;
+            }
+        }
+        if (best == null) return null;
+        var effect = best.Match.Effect ?? new DebuffInfo(best.Reason, best.First.Title,
+            DebuffVisualCatalog.ResolveComboIcon(best), DebuffVisualCatalog.SynergyBuffColor,
+            DebuffCategory.SynergyBuff, null, Kind: EffectKind.AllyBuff);
+        return new TeammateDebuffSummary(best.Teammate, MultiplayerPlayerInfo.GetPlayerDisplayName(best.Teammate),
+            [effect], [best.First]) { Missed = best };
+    }
+
+    internal bool StillAvailable(HandCombo missed, bool onlyPlayable)
+        => CanCooperate(missed.Teammate) && missed.Teammate.PlayerCombatState is { } state
+            && state.Hand.Cards.Contains(missed.First)
+            && rules.All(rule => rule.AllowsCard(state, missed.First, onlyPlayable));
 
     public List<TeammateDebuffSummary> CollectTeammateDebuffs(
         ICombatState combatState,
@@ -52,7 +91,8 @@ internal sealed partial class ReminderRuleEngine(params IReminderRule[] rules)
             return results;
         }
 
-        var evalContext = new ReminderEvaluationContext(localPlayer, playedFacts, enemyScope, combatContext);
+        var evalContext = new ReminderEvaluationContext(localPlayer, playedFacts, playedCard,
+            new CombatPreview(enemyScope), combatContext);
         var debuffFilters = GetFilters(evalContext);
 
         foreach (Player teammate in combatState.Players)
@@ -80,7 +120,7 @@ internal sealed partial class ReminderRuleEngine(params IReminderRule[] rules)
                 bool cardContributes = false;
                 foreach (DebuffInfo effect in analysis.Debuffs)
                 {
-                    if (effect.IsCardAffliction || !debuffFilters.All(filter => filter(effect)))
+                    if (effect.IsCardAffliction || !debuffFilters.All(filter => filter(card, effect)))
                     {
                         continue;
                     }

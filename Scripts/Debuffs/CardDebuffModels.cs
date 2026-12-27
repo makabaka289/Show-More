@@ -31,4 +31,7 @@ public sealed record TeammateDebuffSummary(
     Player Player,
     string PlayerName,
     IReadOnlyList<DebuffInfo> Debuffs,
-    IReadOnlyList<CardModel> DebuffCards);
+    IReadOnlyList<CardModel> DebuffCards)
+{
+    internal HandCombo? Missed { get; init; }
+}

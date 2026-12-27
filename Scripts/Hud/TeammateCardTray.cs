@@ -23,6 +23,7 @@ public sealed partial class TeammateCardTray : Control
     private readonly Dictionary<CardModel, TeammateCardSlot> _slotsByModel = new(ReferenceEqualityComparer.Instance);
     private int _hoveredSlotCount;
     private Tween? _trayFadeTween;
+    private bool _hiding;
     private double _nextEnterScheduleSec;
     private bool _isObscured;
     private bool _wantsVisible;
@@ -36,6 +37,7 @@ public sealed partial class TeammateCardTray : Control
     public float CurrentTrayHeight { get; private set; }
 
     public bool IsObscured => _isObscured;
+    internal IReadOnlyList<TeammateCardSlot> ActiveSlots => _activeSlots;
 
     public void SetObscured(bool obscured)
     {
@@ -48,6 +50,11 @@ public sealed partial class TeammateCardTray : Control
         if (obscured)
         {
             _trayFadeTween?.Kill();
+            if (_hiding)
+            {
+                _hiding = false;
+                SetTrayHeight(0f);
+            }
             Visible = false;
             foreach (TeammateCardSlot slot in _activeSlots)
             {
@@ -96,11 +103,13 @@ public sealed partial class TeammateCardTray : Control
         AddChild(_row);
 
         RunEventHub.TargetingBegan += ClearCardHovers;
+        ManualMarkOverlay.PickingStarted += ClearCardHovers;
     }
 
     public override void _ExitTree()
     {
         RunEventHub.TargetingBegan -= ClearCardHovers;
+        ManualMarkOverlay.PickingStarted -= ClearCardHovers;
 
         _trayFadeTween?.Kill();
         ClearSlotsImmediate();
@@ -142,6 +151,7 @@ public sealed partial class TeammateCardTray : Control
         }
 
         _wantsVisible = true;
+        _hiding = false;
         _trayFadeTween?.Kill();
         if (_isObscured)
         {
@@ -370,6 +380,9 @@ public sealed partial class TeammateCardTray : Control
 
     private void FadeOutAndHide(bool clearHeight)
     {
+        // Settings, hand and combat events can all request the same hide on adjacent frames.
+        // Do not restart the fade while the departing cards are already animating out.
+        if (_hiding && !_isObscured) return;
         _trayFadeTween?.Kill();
 
         if (_isObscured)
@@ -394,8 +407,9 @@ public sealed partial class TeammateCardTray : Control
 
         AnimateAllCardsOut();
 
+        _hiding = true;
         _trayFadeTween = CreateTween();
-        _trayFadeTween.TweenProperty(this, "modulate:a", 0f, 0.22)
+        _trayFadeTween.TweenProperty(this, "modulate:a", 0f, 0.20)
             .SetTrans(Tween.TransitionType.Quad)
             .SetEase(Tween.EaseType.Out);
         _trayFadeTween.TweenCallback(Callable.From(() =>
@@ -404,6 +418,7 @@ public sealed partial class TeammateCardTray : Control
             {
                 return;
             }
+            _hiding = false;
             Visible = false;
             if (clearHeight)
             {

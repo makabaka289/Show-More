@@ -18,6 +18,8 @@ internal static class TeammateHudCoordinator
     private static bool _refreshQueued;
     private static bool _occlusionQueued;
 
+    internal static IReadOnlyCollection<TeammatePlayerStateAttachment> ActiveRows => Rows;
+
     internal static CombatSynergyContext GetCombatContext(ICombatState? combat)
         => combat == null || Rows.Count == 0
             ? CardDebuffInspector.ResolveCombatContext(combat)

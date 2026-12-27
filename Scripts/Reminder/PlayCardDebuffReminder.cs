@@ -337,7 +337,7 @@ public sealed partial class PlayCardDebuffReminder : Control
 
             var hasLabel = new Label
             {
-                Text = ShowMoreText.Get("has_debuff"),
+                Text = ShowMoreText.Get(teammate.Missed != null ? "toast_lead" : "has_debuff"),
                 VerticalAlignment = VerticalAlignment.Center,
                 SizeFlagsVertical = SizeFlags.ShrinkCenter,
                 MouseFilter = MouseFilterEnum.Ignore
@@ -378,6 +378,32 @@ public sealed partial class PlayCardDebuffReminder : Control
                 }
             }
 
+            if (teammate.Missed is { Benefit: { } benefit } opportunity)
+            {
+                var title = new Label
+                {
+                    Name = "MissedCardTitle", Text = opportunity.First.Title, MouseFilter = MouseFilterEnum.Ignore,
+                    SizeFlagsVertical = SizeFlags.ShrinkCenter
+                };
+                title.AddThemeFontSizeOverride("font_size", 19);
+                if (title.GetCombinedMinimumSize().X > 190)
+                {
+                    title.ClipText = true;
+                    title.TextOverrunBehavior = TextServer.OverrunBehavior.TrimEllipsis;
+                    title.CustomMinimumSize = new Vector2(190, 0);
+                }
+                row.AddChild(title);
+                var gain = new Label
+                {
+                    Name = "MissedBenefit", Text = string.Format(ShowMoreText.Get("toast_gain"),
+                        ShowMoreText.BenefitText(benefit)),
+                    SizeFlagsVertical = SizeFlags.ShrinkCenter, MouseFilter = MouseFilterEnum.Ignore
+                };
+                gain.AddThemeFontSizeOverride("font_size", 19);
+                gain.AddThemeColorOverride("font_color", benefit.Kind == ComboBenefitKind.Block
+                    ? new Color("98ddff") : new Color("ffac86"));
+                row.AddChild(gain);
+            }
             rootColumn.AddChild(row);
         }
 
